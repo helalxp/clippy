@@ -281,8 +281,19 @@ transcript = {"segments": [{"words": [
     {"word": " مرحبا", "start": 0.0, "end": 0.45},
     {"word": " بالعالم", "start": 0.45, "end": 0.95},
 ]}]}
-if not generate_ass(transcript, 0, 1.0, str(ass_path), font_name="Anton", uppercase=True):
+if not generate_ass(
+    transcript, 0, 1.0, str(ass_path),
+    font_name="Anton", uppercase=True, effect="highlight",
+):
     raise SystemExit("Arabic ASS subtitle generation returned no events.")
+
+styles = {
+    line.split(",", 1)[0]: line.rsplit(",", 1)[-1]
+    for line in ass_path.read_text(encoding="utf-8-sig").splitlines()
+    if line.startswith("Style:")
+}
+if styles.get("Style: Default") != "-1" or styles.get("Style: Active") != "-1":
+    raise SystemExit(f"Arabic ASS styles did not enable whole-line bidi layout: {styles}")
 filter_graph = subtitles_filter(str(ass_path))
 if "shaping=complex" not in filter_graph:
     raise SystemExit("Arabic ASS filter did not request complex shaping.")
