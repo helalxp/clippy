@@ -350,6 +350,14 @@ def _escape_ass_text(text):
     return str(text).replace('\\', '/').replace('{', '(').replace('}', ')')
 
 
+_RTL_TEXT_RE = re.compile(r"[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]")
+
+
+def _contains_rtl_text(value):
+    """Whether a word contains characters from an RTL writing system."""
+    return bool(_RTL_TEXT_RE.search(str(value or "")))
+
+
 def _dim_hex_color(hex_color, opacity, fallback="FFFFFF"):
     """Fully-opaque 'dimmed' variant of a color (scaled toward black).
 
@@ -421,6 +429,16 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
     def seam_prefix(t):
         return "{\\an5}" if any(a <= t < b for a, b in seam_ranges) else ""
 
+    # Clippy burns these generated ASS files through FFmpeg/libass. Encoding=-1
+    # enables libass's whole-line bidi layout across the per-word karaoke tags.
+    # Keep the standard encoding for LTR text so existing English output is unchanged.
+    has_rtl_text = any(
+        _contains_rtl_text(word.get("word", ""))
+        for block in blocks
+        for word in block
+    )
+    ass_encoding = -1 if has_rtl_text else 1
+
     safe_font = _sanitize_font_name(font_name)
     base_opacity = _clamp_number(base_opacity, 0.05, 1.0, 1.0)
     # Dim inactive words via a fully-opaque scaled color (NOT alpha — see
@@ -479,7 +497,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
             f"Style: Active,{safe_font},{final_fontsize},"
             f"{hex_to_ass_color(on_box, 1.0)},{hex_to_ass_color(on_box, 1.0)},"
             f"{box_colour},{box_colour},1,0,0,0,100,100,0,0,3,{pad},0,"
-            f"{ass_alignment},10,10,{int(_clamp_number(margin_v, 0, 200, SAFE_MARGIN_V))},1\n"
+            f"{ass_alignment},10,10,{int(_clamp_number(margin_v, 0, 200, SAFE_MARGIN_V))},{ass_encoding}\n"
         )
 
     header = (
@@ -496,7 +514,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: Default,{safe_font},{final_fontsize},{primary_colour},{primary_colour},"
         f"{outline_colour},{back_colour},1,0,0,0,100,100,0,0,{border_style},"
-        f"{outline_width},{shadow},{ass_alignment},10,10,{int(_clamp_number(margin_v, 0, 200, SAFE_MARGIN_V))},1\n"
+        f"{outline_width},{shadow},{ass_alignment},10,10,{int(_clamp_number(margin_v, 0, 200, SAFE_MARGIN_V))},{ass_encoding}\n"
         f"{active_style}"
         "\n"
         "[Events]\n"
