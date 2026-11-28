@@ -426,6 +426,10 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
         for block in blocks for word in block
     )
 
+    # libass Encoding=-1 enables whole-line bidi layout across inline karaoke
+    # overrides. Keep standard ASS encoding for Latin-only subtitles.
+    ass_encoding = -1 if has_rtl_text else 1
+
     # ASS inline overrides before the first strong character can make libass
     # resolve an Arabic dialogue event as LTR. Set its paragraph base direction
     # before scene-alignment and per-word style tags are encountered.
@@ -494,7 +498,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
             f"Style: Active,{safe_font},{final_fontsize},"
             f"{hex_to_ass_color(on_box, 1.0)},{hex_to_ass_color(on_box, 1.0)},"
             f"{box_colour},{box_colour},1,0,0,0,100,100,0,0,3,{pad},0,"
-            f"{ass_alignment},10,10,{int(_clamp_number(margin_v, 0, 200, SAFE_MARGIN_V))},1\n"
+            f"{ass_alignment},10,10,{int(_clamp_number(margin_v, 0, 200, SAFE_MARGIN_V))},{ass_encoding}\n"
         )
 
     header = (
@@ -511,7 +515,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
         f"Style: Default,{safe_font},{final_fontsize},{primary_colour},{primary_colour},"
         f"{outline_colour},{back_colour},1,0,0,0,100,100,0,0,{border_style},"
-        f"{outline_width},{shadow},{ass_alignment},10,10,{int(_clamp_number(margin_v, 0, 200, SAFE_MARGIN_V))},1\n"
+        f"{outline_width},{shadow},{ass_alignment},10,10,{int(_clamp_number(margin_v, 0, 200, SAFE_MARGIN_V))},{ass_encoding}\n"
         f"{active_style}"
         "\n"
         "[Events]\n"
