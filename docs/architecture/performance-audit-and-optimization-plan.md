@@ -1,6 +1,6 @@
 # Clippy performance audit and optimization plan
 
-**Status:** Audit documented; implementation decisions pending user approval  
+**Status:** Audit documented; Decision 1 implemented; remaining optimization decisions pending user approval  
 **Audit date:** 2026-11-29  
 **Audit base:** `main` at `608344a0178ec6f0c104f920e2fb07c506dedc65`  
 **Working branch:** `performance/stability-baseline`  
@@ -101,11 +101,13 @@ No startup validation should be removed or bypassed merely to make the launch be
 
 The release desktop shell is built as a Windows GUI-subsystem application. The supervisor starts exactly three console child applications for the managed services: Node PO-token provider, Python/Uvicorn backend, and Node Remotion renderer.
 
-Their stdout/stderr are redirected to Clippy log files, but the three service `Command::spawn()` calls do not currently request hidden-console creation on Windows. Redirection does not by itself prevent a console from being allocated. The runtime setup PowerShell commands already use the Windows `CREATE_NO_WINDOW` creation flag, which is a precedent in this codebase.
+Their stdout/stderr are redirected to Clippy log files. Before this branch's first approved change, the three service `Command::spawn()` calls did not request hidden-console creation on Windows. Redirection alone does not prevent a console from being allocated.
 
-**Low-risk proposed fix:** use the equivalent Windows creation flag on those three service launches while preserving the existing log redirection, process supervision, health checks, and shutdown behavior.
+**Implemented on `performance/stability-baseline`:** a shared `configure_hidden_console()` helper now applies Windows `CREATE_NO_WINDOW` (`0x08000000`) to the bgutil provider, Python/Uvicorn backend, and Node/Remotion renderer commands before spawning them. The helper is a no-op on non-Windows platforms.
 
-Expected result: the three unwanted terminal windows disappear. This is a user-experience fix, not a meaningful CPU-performance optimization. The main risk is reduced direct-console visibility during debugging; the existing log files remain the intended diagnostic channel.
+The existing stdout/stderr redirection, process Job Object assignment, service health checks, optional-provider fallback, error handling, and shutdown behavior are preserved. The existing runtime setup PowerShell commands already used the same Windows creation flag.
+
+Expected result: the three unwanted terminal windows no longer appear in packaged Windows release launches. This is a user-experience fix, not a meaningful CPU-performance optimization. Direct-console visibility is reduced for debugging; the existing Clippy log files remain the diagnostic channel. **Windows build and launch validation are still pending and must be completed before treating the behavior as runtime-verified.**
 
 ## 6. Existing telemetry and measurement gaps
 
@@ -130,12 +132,12 @@ The existing `JOB_CPU` marker is useful for comparing versions, but CPU-seconds 
 
 ## 7. Proposed work order and approval gates
 
-Every item below remains **pending user approval**. No implementation is authorized merely by being listed here.
+Items not explicitly marked complete below remain **pending user approval**. No implementation is authorized merely by being listed here.
 
 | Order | Proposal | Expected benefit | Trade-offs and risks | Output/behavior risk |
 |---|---|---|---|---|
 | 0 | Capture a baseline before editing | Establish which phase actually saturates the PC and avoid tuning the wrong subsystem | Requires one repeatable startup and one repeatable generation run with measurements | None; no code change |
-| 1 | Hide the three service consoles with `CREATE_NO_WINDOW` | Removes the three unwanted terminal windows | Direct console debugging is no longer available; logs must remain intact | Very low; process startup and service behavior should be identical |
+| 1 | **COMPLETE on this branch:** hide the three service consoles with `CREATE_NO_WINDOW` | Removes the three unwanted terminal windows | Direct console debugging is no longer available; logs remain intact | Very low; Windows validation pending |
 | 2 | Add a Windows-safe FFmpeg thread cap after verifying the packaged executable path | Reduce thread oversubscription when several FFmpeg jobs run at once | Too-low thread counts can make one render slower; a container-only wrapper is not sufficient for Windows | Low if only thread scheduling is capped; must verify decoded output/audio parity |
 | 3 | Tune `CLIP_WORKERS` using measured CPU capacity and render results | Reduce the number of simultaneously active clip pipelines and improve desktop responsiveness | Lower parallelism can increase total job wall time; a fixed value may be poor across different CPUs | Clip content should remain the same; scheduling/order/failure behavior still needs testing |
 | 4 | Optimize Remotion bundle startup with a fingerprinted persistent cache | Avoid repeating expensive bundling when the source/runtime has not changed | Cache invalidation, update compatibility, and cleanup become more complex | No automatic-generation output change expected; editor render parity and cold-start/update tests required |
@@ -143,6 +145,18 @@ Every item below remains **pending user approval**. No implementation is authori
 | 6 | Consider lazy startup for the optional PO-token provider, only if measured | Faster startup for users who only process local files | YouTube URL workflows need correct on-demand startup, health checks, retry, and shutdown behavior | Could affect URL downloads; test YouTube and non-YouTube paths separately |
 | Separate decision | Revisit the 4500 MB GPU admission threshold on 4 GB hardware | Could improve queue progress if the current policy is too restrictive | Could admit jobs without enough VRAM and cause OOM, broken encodes, or failed scene analysis | High; do not change without VRAM measurements |
 | Not recommended as a default | Force GPU Whisper/NVENC or change models/quality settings | May improve some workloads on some machines | 4 GB VRAM is constrained; model/encoder settings can affect compatibility, quality, or output characteristics | High; not part of the behavior-preserving first pass |
+
+### Completed decision 1: Hide the three service consoles
+
+- **User decision:** Approved.
+- **Code:** `desktop/src-tauri/src/supervisor.rs`.
+- **Implementation:** Added `configure_hidden_console()` and applied it to the bgutil Node process, backend Python/Uvicorn process, and renderer Node process before each spawn.
+- **Windows flag:** `CREATE_NO_WINDOW = 0x08000000`.
+- **Non-Windows behavior:** The helper is a no-op.
+- **Preserved:** Existing stdout/stderr log redirection, child-process arguments and environment, Job Object assignment, health checks, provider fallback, error handling, and shutdown logic.
+- **Expected impact:** Removes the three console windows. No video pipeline, model, media output, concurrency, or performance setting was changed.
+- **Validation status:** Source diff reviewed. Automated Windows build/CI and a packaged-app launch check have not yet been run; verify that the windows are gone and all three log files continue receiving service output.
+- **Rollback:** Revert the single code commit for this change. The audit document should then be updated to mark this decision reverted.
 
 ### Decision protocol
 
@@ -212,4 +226,4 @@ Capture one normal cold/warm startup and one representative raw-video generation
 
 ---
 
-**Current implementation status:** Documentation only. No processing defaults, thread counts, concurrency limits, GPU settings, startup checks, service launch flags, or rendering code have been changed.
+**Current implementation status:** Decision 1 is implemented on this branch and documented above. No processing defaults, thread counts, concurrency limits, GPU settings, startup checks, or rendering code have been changed. The only runtime code change hides the three supervised Windows service consoles. Windows build/CI and packaged-app launch validation remain pending.
