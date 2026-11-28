@@ -221,6 +221,20 @@ const BACKEND_HOST: &str = "127.0.0.1";
 const RENDERER_HOST: &str = "127.0.0.1";
 const BGUTIL_VERSION: &str = "1.3.2";
 
+// Keep supervised console applications from opening extra Windows terminal
+// windows. Their stdout/stderr remain redirected to Clippy's log files.
+fn configure_hidden_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
 fn allocate_loopback_port() -> Result<u16, String> {
     // Ask Windows for an available ephemeral port instead of assuming that
     // fixed ports belong to Clippy. The listener is released immediately
@@ -545,7 +559,8 @@ impl Supervisor {
         // rest of Clippy: if it cannot start, keep the app usable and let
         // yt-dlp continue without this optional provider.
         let bgutil_server_entry = paths.bgutil_server.join("build").join("main.js");
-        let bgutil_process = match Command::new(&paths.node)
+        let mut bgutil_command = Command::new(&paths.node);
+        bgutil_command
             .arg(&bgutil_server_entry)
             .arg("--port")
             .arg(&bgutil_port_arg)
@@ -557,9 +572,9 @@ impl Supervisor {
             .env_remove("NPM_CONFIG_PREFIX")
             .env_remove("NPM_CONFIG_USERCONFIG")
             .stdout(Stdio::from(bgutil_log.try_clone().map_err(|e| e.to_string())?))
-            .stderr(Stdio::from(bgutil_log.try_clone().map_err(|e| e.to_string())?))
-            .spawn()
-        {
+            .stderr(Stdio::from(bgutil_log.try_clone().map_err(|e| e.to_string())?));
+        configure_hidden_console(&mut bgutil_command);
+        let bgutil_process = match bgutil_command.spawn() {
             Ok(mut process) => {
                 if let Err(error) = job.assign(&process) {
                     let mut failed_process = Some(process);
@@ -603,7 +618,7 @@ impl Supervisor {
             .as_ref()
             .map(|_| format!("http://{BACKEND_HOST}:{bgutil_port}"));
 
-        let mut backend = Command::new(&paths.python)
+        let mut backend_command = Command::new(&paths.python)
             .args([
                 "-m",
                 "uvicorn",
@@ -675,7 +690,9 @@ impl Supervisor {
             .stdout(Stdio::from(
                 backend_log.try_clone().map_err(|e| e.to_string())?,
             ))
-            .stderr(Stdio::from(backend_log))
+            .stderr(Stdio::from(backend_log));
+        configure_hidden_console(&mut backend_command);
+        let mut backend = backend_command
             .spawn()
             .map_err(|e| format!("Could not start the Clippy backend: {e}"))?;
         if let Err(error) = job.assign(&backend) {
@@ -684,7 +701,8 @@ impl Supervisor {
             return Err(error);
         }
 
-        let renderer = Command::new(&paths.node)
+        let mut renderer_command = Command::new(&paths.node);
+        renderer_command
             .arg(
                 paths
                     .root
@@ -706,8 +724,9 @@ impl Supervisor {
             .env("REMOTION_BROWSER_EXECUTABLE", &paths.browser_executable)
             .env("REMOTION_BUNDLE_PATH", paths.root.join("remotion"))
             .stdout(Stdio::from(renderer_stdout))
-            .stderr(Stdio::from(renderer_log))
-            .spawn();
+            .stderr(Stdio::from(renderer_log));
+        configure_hidden_console(&mut renderer_command);
+        let renderer = renderer_command.spawn();
 
         let mut renderer = match renderer {
             Ok(child) => child,
