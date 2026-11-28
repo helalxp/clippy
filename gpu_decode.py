@@ -25,6 +25,8 @@ import subprocess
 import threading
 import time
 
+from ffmpeg_threads import prepare_ffmpeg_command
+
 ENABLED = os.environ.get("GPU_DECODE", "1").strip() != "0"
 RENDER = ENABLED and os.environ.get("GPU_DECODE_RENDER", "1").strip() != "0"
 MIN_FREE_MB = int(os.environ.get("GPU_DECODE_MIN_FREE_MB", "2500") or 0)
@@ -155,11 +157,11 @@ def run(build, runner, ok=lambda result: result.returncode == 0, path=None, rend
     cmd = build(on_gpu)
     if on_gpu and cmd == build(False):
         on_gpu = False  # nothing to put on the card
-    result = runner(cmd)
+    result = runner(prepare_ffmpeg_command(cmd))
     if on_gpu and not ok(result):
         note(True, failed=True)
         print("   ⚠️ GPU decode failed, decoding on the CPU")
-        return runner(build(False))
+        return runner(prepare_ffmpeg_command(build(False)))
     note(on_gpu)
     return result
 
