@@ -388,3 +388,29 @@ The supplied job also showed ASR recognition errors, GPU/encoder pressure, and t
 | P4 | Low-VRAM render stability | Worker-count comparison documents fallbacks, encoder failures, caption success, and total time |
 | P5 | Temporary-file cleanup lifecycle | Cleanup errors cannot mark an already-delivered clip as failed |
 
+
+
+#### I. Windows validation previously skipped the new packaged Arabic smoke test — P1 validation gap (corrected)
+
+The Windows workflow originally rebuilt and downloaded the CPU runtime, then ran
+`desktop/smoke-test-runtime.ps1`, only when changes matched Python runtime
+inputs such as `requirements/`, `requirements*.txt`,
+`desktop/build-python-runtime.ps1`, or `desktop/runtime-contract.json`.
+
+This PR changes `desktop/prepare-payload.ps1` and
+`desktop/smoke-test-runtime.ps1`, but not those runtime inputs. Under the
+ordinary `pull_request` event, the workflow would therefore have skipped the
+managed runtime smoke step even though that step now contains the Arabic
+RAQM/FriBiDi and libass checks.
+
+**Correction on this branch:** `.github/workflows/windows-desktop-validation.yml`
+now emits a separate `smoke_test_changed` flag for changes to those two
+packaging/smoke scripts. That flag builds and downloads the CPU runtime and
+runs the packaged smoke test. The CUDA runtime build remains gated only by
+actual Python runtime input changes, so this validation-only change does not
+trigger the large CUDA runtime rebuild.
+
+**Validation boundary:** The workflow change has been committed, but the new
+Windows run must complete successfully before the packaged Arabic smoke test
+can be considered exercised on the final PR head.
+
