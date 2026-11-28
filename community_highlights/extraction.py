@@ -11,6 +11,7 @@ from typing import Any, Callable, Sequence
 
 from .rolling_capture import SegmentRecord, RollingCaptureError
 from .diagnostics import BoundedStderrTail, log_event, summarize_ffmpeg_stderr
+from ffmpeg_threads import prepare_ffmpeg_command
 
 
 def _concat_quote(path: Path) -> str:
@@ -26,6 +27,7 @@ def _run_ffmpeg(
     timeout: int,
 ) -> tuple[int, dict[str, str]]:
     """Run FFmpeg while draining stderr into a fixed-size tail buffer."""
+    args = prepare_ffmpeg_command(args)
     kwargs = {
         "shell": False,
         "stdin": subprocess.DEVNULL,
