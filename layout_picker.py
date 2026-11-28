@@ -152,7 +152,7 @@ def _ffmpeg_frames(video_path, n):
     frames = []
     for i in range(n):
         try:
-            r = subprocess.run(
+            r = run_ffmpeg(
                 ["ffmpeg", "-v", "error", "-ss", f"{i * duration / n:.3f}",
                  "-i", video_path, "-frames:v", "1", "-c:v", "png",
                  "-f", "image2pipe", "-"],
