@@ -11,6 +11,7 @@ from pydantic import BaseModel
 import gemini_worker
 from edit_builder import build_filter_string
 from ffmpeg_utils import video_encode_args, QUALITY, METADATA_SCRUB
+from ffmpeg_threads import run_ffmpeg
 
 
 class EditDecision(BaseModel):
@@ -371,7 +372,7 @@ class VideoEditor:
             '-f', 'null', '-',
         ]
         try:
-            result = subprocess.run(
+            result = run_ffmpeg(
                 [a.encode('utf-8') if isinstance(a, str) else a for a in cmd],
                 env=env, capture_output=True, timeout=120,
             )
@@ -425,7 +426,7 @@ class VideoEditor:
         if not filter_data or not filter_data.get("filter_string"):
             print("⚠️ No filter string found. Copying original.")
             try:
-                subprocess.run(['ffmpeg', '-y', '-i', input_path, '-c', 'copy',
+                run_ffmpeg(['ffmpeg', '-y', '-i', input_path, '-c', 'copy',
                                 *METADATA_SCRUB, output_path], timeout=1800)
             except subprocess.TimeoutExpired:
                 raise RuntimeError("FFmpeg copy timed out after 1800s.")
@@ -515,7 +516,7 @@ class VideoEditor:
                 else:
                     cmd_bytes.append(arg)
             
-            subprocess.run(cmd_bytes, check=True, env=env, timeout=1800)
+            run_ffmpeg(cmd_bytes, check=True, env=env, timeout=1800)
         except subprocess.TimeoutExpired:
             print("❌ FFmpeg filter timed out after 1800s.")
             raise RuntimeError("FFmpeg filter timed out after 1800s.")
