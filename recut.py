@@ -26,6 +26,7 @@ import uuid
 
 from ffmpeg_utils import (METADATA_SCRUB, QUALITY_FAST, audio_encode_args,
                           video_encode_args)
+from ffmpeg_threads import run_ffmpeg
 
 # EDL limits. Deliberately generous — the editor is for humans fixing cuts,
 # not for stitching feature films.
@@ -251,7 +252,7 @@ FFMPEG_TIMEOUT_SECONDS = 1800
 
 def _run_ffmpeg(command):
     try:
-        result = subprocess.run(
+        result = run_ffmpeg(
             command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             timeout=FFMPEG_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
