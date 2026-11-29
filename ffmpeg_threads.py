@@ -105,7 +105,9 @@ def _log_command_result(*, inputs: int, decoder_added: int,
     with _LOG_LOCK:
         _LOG_STATS["commands_seen"] += 1
         command_number = _LOG_STATS["commands_seen"]
-        if limit > 0 and (decoder_added or filter_added or complex_filter_added):
+        if limit > 0 and (
+            decoder_added or decoder_preserved or filter_added or complex_filter_added
+        ):
             _LOG_STATS["commands_limited"] += 1
         _LOG_STATS["decoder_limits_added"] += decoder_added
         _LOG_STATS["decoder_limits_preserved"] += decoder_preserved
