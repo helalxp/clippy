@@ -1,0 +1,117 @@
+import subprocess
+
+import ffmpeg_threads
+
+
+def _enable_desktop(monkeypatch, *, cpus=16, workers=6):
+    monkeypatch.setenv("CLIPPY_DESKTOP_MODE", "1")
+    monkeypatch.delenv("FFMPEG_THREADS", raising=False)
+    monkeypatch.setenv("CLIP_WORKERS", str(workers))
+    monkeypatch.setattr(ffmpeg_threads.os, "cpu_count", lambda: cpus)
+
+
+def test_thread_policy_is_off_outside_desktop_by_default(monkeypatch):
+    monkeypatch.delenv("CLIPPY_DESKTOP_MODE", raising=False)
+    monkeypatch.delenv("FFMPEG_THREADS", raising=False)
+    assert ffmpeg_threads.ffmpeg_thread_limit() == 0
+
+
+def test_desktop_default_divides_cpu_budget_across_clip_workers(monkeypatch):
+    _enable_desktop(monkeypatch, cpus=16, workers=6)
+    assert ffmpeg_threads.ffmpeg_thread_limit() == 1
+
+    _enable_desktop(monkeypatch, cpus=32, workers=6)
+    assert ffmpeg_threads.ffmpeg_thread_limit() == 2
+
+
+def test_explicit_thread_override_takes_precedence(monkeypatch):
+    monkeypatch.delenv("CLIPPY_DESKTOP_MODE", raising=False)
+    monkeypatch.setenv("FFMPEG_THREADS", "3")
+    assert ffmpeg_threads.ffmpeg_thread_limit() == 3
+
+
+def test_zero_override_disables_thread_limits(monkeypatch):
+    _enable_desktop(monkeypatch)
+    monkeypatch.setenv("FFMPEG_THREADS", "0")
+    assert ffmpeg_threads.ffmpeg_thread_limit() == 0
+
+
+def test_prepare_adds_decoder_and_filter_limits_for_each_input(monkeypatch):
+    monkeypatch.setenv("FFMPEG_THREADS", "2")
+    command = [
+        "ffmpeg", "-y",
+        "-i", "input.mp4",
+        "-i", "logo.png",
+        "-filter_complex", "[0:v][1:v]overlay",
+        "-c:v", "libx264", "out.mp4",
+    ]
+
+    assert ffmpeg_threads.prepare_ffmpeg_command(command) == [
+        "ffmpeg",
+        "-filter_threads", "2",
+        "-filter_complex_threads", "2",
+        "-y",
+        "-threads", "2", "-i", "input.mp4",
+        "-threads", "2", "-i", "logo.png",
+        "-filter_complex", "[0:v][1:v]overlay",
+        "-c:v", "libx264", "out.mp4",
+    ]
+
+
+def test_prepare_preserves_existing_thread_options(monkeypatch):
+    monkeypatch.setenv("FFMPEG_THREADS", "2")
+    command = [
+        "ffmpeg",
+        "-filter_threads", "1",
+        "-threads", "5", "-i", "input.mp4",
+        "-filter_complex_threads", "1",
+        "-i", "logo.png",
+        "-threads", "4", "out.mp4",
+    ]
+
+    prepared = ffmpeg_threads.prepare_ffmpeg_command(command)
+    assert prepared.count("-filter_threads") == 1
+    assert prepared.count("-filter_complex_threads") == 1
+    assert prepared[prepared.index("-i") - 2:prepared.index("-i")] == ["-threads", "5"]
+
+    second_input = prepared.index("-i", prepared.index("-i") + 1)
+    assert prepared[second_input - 2:second_input] == ["-threads", "2"]
+    assert prepared[-3:] == ["-threads", "4", "out.mp4"]
+
+
+def test_prepare_ignores_ffprobe_and_non_ffmpeg_commands(monkeypatch):
+    monkeypatch.setenv("FFMPEG_THREADS", "2")
+    probe = ["ffprobe", "-v", "error", "-i", "input.mp4"]
+    other = ["python", "worker.py", "input.mp4"]
+    assert ffmpeg_threads.prepare_ffmpeg_command(probe) == probe
+    assert ffmpeg_threads.prepare_ffmpeg_command(other) == other
+
+
+def test_prepare_supports_absolute_windows_executable_and_bytes(monkeypatch):
+    monkeypatch.setenv("FFMPEG_THREADS", "1")
+    command = [b"C:\\Clippy\\runtime\\ffmpeg\\bin\\ffmpeg.exe", b"-i", b"input.mp4"]
+    prepared = ffmpeg_threads.prepare_ffmpeg_command(command)
+    assert prepared[:5] == [
+        command[0],
+        b"-filter_threads", b"1",
+        b"-filter_complex_threads", b"1",
+    ]
+    assert prepared[5:8] == [b"-threads", b"1", b"-i"]
+
+
+def test_run_ffmpeg_passes_normalized_argv_to_subprocess(monkeypatch):
+    monkeypatch.setenv("FFMPEG_THREADS", "2")
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(ffmpeg_threads.subprocess, "run", fake_run)
+    ffmpeg_threads.run_ffmpeg(["ffmpeg", "-i", "input.mp4", "-f", "null", "-"],
+                              capture_output=True)
+    assert captured["command"][1:5] == [
+        "-filter_threads", "2", "-filter_complex_threads", "2"
+    ]
+    assert captured["kwargs"] == {"capture_output": True}
