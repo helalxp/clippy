@@ -119,7 +119,7 @@ def test_non_desktop_override_keeps_historical_encoder_threading(monkeypatch):
     monkeypatch.delenv("CLIPPY_DESKTOP_MODE", raising=False)
     monkeypatch.setenv("FFMPEG_THREADS", "2")
     monkeypatch.setenv("FFMPEG_ENCODER", "x264")
-    assert ffmpeg_utils.video_encode_args(ffmpeg_utils.QUALITY)[-2:] != ["-threads:v", "2"]
+    assert "-threads:v" not in ffmpeg_utils.video_encode_args(ffmpeg_utils.QUALITY)
 
 
 
