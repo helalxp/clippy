@@ -150,21 +150,31 @@ def note(on_gpu, failed=False):
         _count("gpu")
 
 
+def _prepare_runner_command(command):
+    """Normalize FFmpeg argv, but preserve scalar commands used by injected runners.
+
+    run deliberately accepts an injected runner and command builder. Tests and
+    alternate callers may use strings, bytes, or PathLike objects as opaque
+    command identifiers rather than argv. Those are not FFmpeg argument lists.
+    """
+    if isinstance(command, (str, bytes, os.PathLike)):
+        return command
+    return prepare_ffmpeg_command(command)
+
+
 def run(build, runner, ok=lambda result: result.returncode == 0, path=None, render=True):
-    """Run ``runner(build(on_gpu))``; if the card was used and the result is not
-    ``ok``, run it again on the CPU. Returns the last result."""
+    """Run runner(build(on_gpu)); retry on the CPU when the GPU result is not ok."""
     on_gpu = usable(path, render=render) if path else False
     cmd = build(on_gpu)
     if on_gpu and cmd == build(False):
         on_gpu = False  # nothing to put on the card
-    result = runner(prepare_ffmpeg_command(cmd))
+    result = runner(_prepare_runner_command(cmd))
     if on_gpu and not ok(result):
         note(True, failed=True)
         print("   ⚠️ GPU decode failed, decoding on the CPU")
-        return runner(prepare_ffmpeg_command(build(False)))
+        return runner(_prepare_runner_command(build(False)))
     note(on_gpu)
     return result
-
 
 def on_card(cmd, video_path):
     """``cmd`` with ``video_path`` decoded on the card: the hwaccel options go
