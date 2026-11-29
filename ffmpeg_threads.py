@@ -128,8 +128,14 @@ def _log_command_result(*, inputs: int, decoder_added: int,
 def _log_encoder_limit(requested: bool, threads: int) -> None:
     with _LOG_LOCK:
         _LOG_STATS["encoder_limits_requested"] += int(requested)
+        count = _LOG_STATS["encoder_limits_requested"]
     if requested:
         _log_policy_once()
+        if count == 1 or count % 50 == 0:
+            print(
+                f"[ffmpeg-threads] encoder kind=libx264 scope=video threads={threads}",
+                flush=True,
+            )
 
 
 def _log_summary() -> None:
