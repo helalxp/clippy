@@ -618,7 +618,8 @@ impl Supervisor {
             .as_ref()
             .map(|_| format!("http://{BACKEND_HOST}:{bgutil_port}"));
 
-        let mut backend_command = Command::new(&paths.python)
+        let mut backend_command = Command::new(&paths.python);
+        backend_command
             .args([
                 "-m",
                 "uvicorn",
