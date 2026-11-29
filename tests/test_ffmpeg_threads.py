@@ -130,6 +130,40 @@ def test_prepare_is_idempotent(monkeypatch):
     assert ffmpeg_threads.prepare_ffmpeg_command(once) == once
 
 
+def test_thread_policy_logs_sanitized_settings_and_command_counts(monkeypatch, capsys):
+    _enable_desktop(monkeypatch, cpus=16, workers=6)
+    monkeypatch.setattr(ffmpeg_threads, "_LOG_STATS", {
+        "policy_logged": False,
+        "commands_seen": 0,
+        "commands_limited": 0,
+        "decoder_limits_added": 0,
+        "decoder_limits_preserved": 0,
+        "filter_limits_added": 0,
+        "complex_filter_limits_added": 0,
+        "encoder_limits_requested": 0,
+    })
+
+    ffmpeg_threads.prepare_ffmpeg_command([
+        "C:\\Clippy\\runtime\\ffmpeg.exe",
+        "-i", "private-video-name.mp4",
+        "-filter_complex", "[0:v]crop=...",
+        "output.mp4",
+    ])
+    output = capsys.readouterr().out
+
+    assert "[ffmpeg-threads] policy mode=desktop source=auto threads=1" in output
+    assert "[ffmpeg-threads] command number=1 inputs=1 limit=1 decoder_added=1" in output
+    assert "private-video-name.mp4" not in output
+    assert "crop=..." not in output
+
+    ffmpeg_threads._log_summary()
+    summary = capsys.readouterr().out
+    assert "[ffmpeg-threads] summary" in summary
+    assert "commands_seen=1" in summary
+    assert "commands_limited=1" in summary
+    assert "decoder_limits_added=1" in summary
+
+
 def test_run_ffmpeg_passes_normalized_argv_to_subprocess(monkeypatch):
     monkeypatch.setenv("FFMPEG_THREADS", "2")
     captured = {}
