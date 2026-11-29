@@ -102,6 +102,7 @@ def test_prepare_supports_absolute_windows_executable_and_bytes(monkeypatch):
 
 
 def test_x264_encoder_gets_video_thread_cap_but_nvenc_does_not(monkeypatch):
+    monkeypatch.setenv("CLIPPY_DESKTOP_MODE", "1")
     monkeypatch.setenv("FFMPEG_THREADS", "2")
     monkeypatch.setenv("FFMPEG_ENCODER", "x264")
     x264_args = ffmpeg_utils.video_encode_args(ffmpeg_utils.QUALITY)
@@ -111,6 +112,15 @@ def test_x264_encoder_gets_video_thread_cap_but_nvenc_does_not(monkeypatch):
     monkeypatch.setattr(ffmpeg_utils, "nvenc_available", lambda: True)
     nvenc_args = ffmpeg_utils.video_encode_args(ffmpeg_utils.QUALITY)
     assert "-threads:v" not in nvenc_args
+
+
+
+def test_non_desktop_override_keeps_historical_encoder_threading(monkeypatch):
+    monkeypatch.delenv("CLIPPY_DESKTOP_MODE", raising=False)
+    monkeypatch.setenv("FFMPEG_THREADS", "2")
+    monkeypatch.setenv("FFMPEG_ENCODER", "x264")
+    assert ffmpeg_utils.video_encode_args(ffmpeg_utils.QUALITY)[-2:] != ["-threads:v", "2"]
+
 
 
 def test_prepare_is_idempotent(monkeypatch):
