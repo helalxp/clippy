@@ -18,6 +18,11 @@ _DEFAULT_CLIP_WORKERS = 6
 _MAX_AUTO_THREADS = 2
 
 
+def _desktop_mode_enabled() -> bool:
+    value = os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower()
+    return value in {"1", "true", "yes"}
+
+
 def ffmpeg_thread_limit() -> int:
     """Return the configured per-pool limit, or 0 when limits are disabled.
 
@@ -42,8 +47,7 @@ def ffmpeg_thread_limit() -> int:
         if value > 0:
             return min(value, 64)
 
-    desktop_mode = os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower()
-    if desktop_mode not in {"1", "true", "yes"}:
+    if not _desktop_mode_enabled():
         return 0
 
     try:
@@ -116,7 +120,13 @@ def prepare_ffmpeg_command(command: Sequence[Any]) -> list[Any]:
 
 
 def encoder_thread_args() -> list[str]:
-    """Return the libx264 output-thread option, or an empty list when disabled."""
+    """Limit software video encoding in desktop mode only.
+
+    Container deployments may already use FFMPEG_THREADS for the existing
+    decoder/filter wrapper. Do not silently change their encoder scheduling.
+    """
+    if not _desktop_mode_enabled():
+        return []
     threads = ffmpeg_thread_limit()
     return ["-threads:v", str(threads)] if threads > 0 else []
 
