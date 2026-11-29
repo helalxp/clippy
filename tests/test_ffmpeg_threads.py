@@ -1,6 +1,7 @@
 import subprocess
 
 import ffmpeg_threads
+import ffmpeg_utils
 
 
 def _enable_desktop(monkeypatch, *, cpus=16, workers=6):
@@ -97,6 +98,26 @@ def test_prepare_supports_absolute_windows_executable_and_bytes(monkeypatch):
         b"-filter_complex_threads", b"1",
     ]
     assert prepared[5:8] == [b"-threads:v", b"1", b"-i"]
+
+
+
+def test_x264_encoder_gets_video_thread_cap_but_nvenc_does_not(monkeypatch):
+    monkeypatch.setenv("FFMPEG_THREADS", "2")
+    monkeypatch.setenv("FFMPEG_ENCODER", "x264")
+    x264_args = ffmpeg_utils.video_encode_args(ffmpeg_utils.QUALITY)
+    assert x264_args[-2:] == ["-threads:v", "2"]
+
+    monkeypatch.setenv("FFMPEG_ENCODER", "nvenc")
+    monkeypatch.setattr(ffmpeg_utils, "nvenc_available", lambda: True)
+    nvenc_args = ffmpeg_utils.video_encode_args(ffmpeg_utils.QUALITY)
+    assert "-threads:v" not in nvenc_args
+
+
+def test_prepare_is_idempotent(monkeypatch):
+    monkeypatch.setenv("FFMPEG_THREADS", "2")
+    command = ["ffmpeg", "-i", "input.mp4", "-f", "null", "-"]
+    once = ffmpeg_threads.prepare_ffmpeg_command(command)
+    assert ffmpeg_threads.prepare_ffmpeg_command(once) == once
 
 
 def test_run_ffmpeg_passes_normalized_argv_to_subprocess(monkeypatch):
