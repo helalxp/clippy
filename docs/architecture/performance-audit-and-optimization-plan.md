@@ -1,6 +1,6 @@
 # Clippy performance audit and optimization plan
 
-**Status:** Audit documented; Decision 1 implemented; remaining optimization decisions pending user approval  
+**Status:** Decisions 1 and 2 implemented on the working branch; runtime validation pending; later optimization decisions remain approval-gated  
 **Audit date:** 2026-11-29  
 **Audit base:** `main` at `608344a0178ec6f0c104f920e2fb07c506dedc65`  
 **Working branch:** `performance/stability-baseline`  
@@ -59,13 +59,31 @@ A brief CPU spike is not automatically a defect. The target is to avoid **sustai
 - This can oversubscribe CPU cores even when each individual FFmpeg invocation looks reasonable. It is a strong candidate for the user's processing stutter, but it must be confirmed with a Windows process/CPU capture.
 - The existing `JOB_NICE=10` path lowers the priority of job subprocesses on Windows to below normal. That helps foreground responsiveness, but it does not cap CPU thread count, memory usage, disk activity, or GPU activity.
 
-### 3.2 Existing FFmpeg thread-cap work may not cover packaged Windows
+### 3.2 Shared FFmpeg thread policy: implemented on this branch
 
-The repository already contains a `bin/ffmpeg` shell wrapper and architecture documentation describing `FFMPEG_THREADS`, `-filter_threads`, and `-filter_complex_threads` caps. The documented wrapper is a POSIX shell script.
+The POSIX `bin/ffmpeg` wrapper remains the existing container/image mechanism. It is not used by the packaged Windows runtime because the supervisor builds a restricted `PATH` without the app's POSIX `bin` directory.
 
-The packaged Windows supervisor constructs a deliberately restricted child `PATH` containing managed Python/CUDA DLL locations, managed Node, the managed FFmpeg directory, and Windows/NVIDIA system paths. It does not add the application `bin` directory. Therefore, the image/container wrapper should **not** be assumed to intercept FFmpeg calls in the packaged Windows app.
+**Implemented:** `ffmpeg_threads.py` now provides one shared argv normalizer and `run_ffmpeg` / `popen_ffmpeg` launch helpers. The automatic desktop policy is active only when `CLIPPY_DESKTOP_MODE=1`:
 
-This is a source-level finding, not proof of what is present in a particular installed build. Before implementing a Windows equivalent, verify the actual executable path and arguments used by the packaged runtime.
+```text
+threads = max(1, min(2, floor(logical_cpu_count / (2 * max(CLIP_WORKERS, 1)))))
+```
+
+With the current default `CLIP_WORKERS=6`, the automatic value is normally 1 on machines with up to 23 logical processors and 2 on machines with 24 or more. This is a **per-pool limit**, not a hard system-wide CPU quota: multiple FFmpeg processes and several pools can still overlap.
+
+The existing `FFMPEG_THREADS` variable remains the explicit override. A positive value overrides the calculated count; `FFMPEG_THREADS=0` disables this policy. Outside packaged desktop mode, no automatic limit is applied. A pre-existing positive `FFMPEG_THREADS` still controls decoder/filter pools as it did for the POSIX wrapper, but the new x264 encoder limit is desktop-only.
+
+For each FFmpeg CLI invocation covered by the Python application:
+- Add video decoder `-threads:v N` immediately before each input unless the caller already supplied `-threads` or `-threads:v` for that input.
+- Add `-filter_threads N` and `-filter_complex_threads N` only when the caller has not supplied those options.
+- Add video encoder `-threads:v N` to the existing libx264 encoder argument builder and the two manual libx264 call sites in `main.py`. NVENC is not given a CPU encoder-thread limit.
+- Stream-copy/mux operations do not get an encoder option because they do not encode video. FFprobe is not modified.
+
+Coverage includes the main generator, GPU and CPU retry paths, scene/reframe analysis, frame sampling, active-speaker analysis, subtitles and hooks (through `gpu_decode.run`), editor rendering/recuts, transcription audio extraction, reference-template analysis, SaaSShorts, and Community Highlights capture/assembly. Existing codec, preset, CRF, pixel format, filtergraph, stream mapping, timestamps, model, clip worker count, and GPU selection settings remain unchanged.
+
+**Known boundary:** Remotion's Node service manages its own render/FFmpeg subprocesses internally. Those renderer-managed processes do not pass through the Python FFmpeg helper and are not changed by this implementation. Remotion editor rendering is a separate path from the normal automatic clip-generation pipeline and should be profiled independently before any change there.
+
+The implementation is deliberately conservative, but it is not a guarantee that CPU usage can never reach 100%. It reduces thread fan-out per FFmpeg pool; Python model work, other processes, and multiple concurrent FFmpeg stages can still saturate a machine.
 
 ### 3.3 GPU admission on a 4 GB card
 
@@ -138,7 +156,7 @@ Items not explicitly marked complete below remain **pending user approval**. No 
 |---|---|---|---|---|
 | 0 | Capture a baseline before editing | Establish which phase actually saturates the PC and avoid tuning the wrong subsystem | Requires one repeatable startup and one repeatable generation run with measurements | None; no code change |
 | 1 | **COMPLETE on this branch:** hide the three service consoles with `CREATE_NO_WINDOW` | Removes the three unwanted terminal windows | Direct console debugging is no longer available; logs remain intact | Very low; Windows validation pending |
-| 2 | Add a Windows-safe FFmpeg thread cap after verifying the packaged executable path | Reduce thread oversubscription when several FFmpeg jobs run at once | Too-low thread counts can make one render slower; a container-only wrapper is not sufficient for Windows | Low if only thread scheduling is capped; must verify decoded output/audio parity |
+| 2 | **IMPLEMENTED on this branch:** shared desktop FFmpeg thread policy | Reduce thread oversubscription across simultaneous FFmpeg work | Too-low limits can lengthen a single render; libx264 threading can change the encoded bitstream | Medium until Windows measurements and media-quality comparison are complete |
 | 3 | Tune `CLIP_WORKERS` using measured CPU capacity and render results | Reduce the number of simultaneously active clip pipelines and improve desktop responsiveness | Lower parallelism can increase total job wall time; a fixed value may be poor across different CPUs | Clip content should remain the same; scheduling/order/failure behavior still needs testing |
 | 4 | Optimize Remotion bundle startup with a fingerprinted persistent cache | Avoid repeating expensive bundling when the source/runtime has not changed | Cache invalidation, update compatibility, and cleanup become more complex | No automatic-generation output change expected; editor render parity and cold-start/update tests required |
 | 5 | Reduce unnecessary deep runtime validation on unchanged installs, only if measurements justify it | Lower repeated startup CPU/disk work | Validation is a reliability/security boundary; weakened checks could hide a broken or tampered runtime | No intended content change, but startup/repair reliability risk is material |
@@ -157,6 +175,20 @@ Items not explicitly marked complete below remain **pending user approval**. No 
 - **Expected impact:** Removes the three console windows. No video pipeline, model, media output, concurrency, or performance setting was changed.
 - **Validation status:** Source diff reviewed. Automated Windows build/CI and a packaged-app launch check have not yet been run; verify that the windows are gone and all three log files continue receiving service output.
 - **Rollback:** Revert the single code commit for this change. The audit document should then be updated to mark this decision reverted.
+
+### Completed decision 2: Shared FFmpeg thread policy
+
+- **User decision:** Approved.
+- **Code:** Added `ffmpeg_threads.py`; updated `ffmpeg_utils.py`, `gpu_decode.py`, `main.py`, `reframe_v2.py`, `frame_sampler.py`, `active_speaker.py`, `layout_picker.py`, `editor.py`, `transcribe_backends.py`, `reference_templates.py`, `saasshorts.py`, `recut.py`, `community_highlights/extraction.py`, and `community_highlights/rolling_capture.py`. Added focused tests in `tests/test_ffmpeg_threads.py`.
+- **Central mechanism:** `prepare_ffmpeg_command()` applies input decoder and filter limits. `run_ffmpeg()` and `popen_ffmpeg()` normalize direct launches. `gpu_decode.run()` normalizes both the GPU attempt and the CPU retry, so fallback does not bypass the policy.
+- **Encoder coverage:** `video_encode_args()` adds a video-only encoder thread limit for software libx264 in desktop mode. The manual libx264 paths in source trimming and custom watermarking use the same option. NVENC is not limited as a CPU encoder.
+- **Automatic default:** `max(1, min(2, floor(logical_cpu_count / (2 * max(CLIP_WORKERS, 1)))))`, where `CLIP_WORKERS` remains 6 by default. The policy does not change `CLIP_WORKERS`.
+- **Override:** Positive `FFMPEG_THREADS` sets the thread count; `FFMPEG_THREADS=0` disables the cap. Automatic defaults apply only to packaged desktop mode. Non-desktop encoder scheduling remains unchanged.
+- **Preserved:** Codec selection, x264/NVENC selection, preset, CRF, pixel format, audio options, FFmpeg filtergraphs, stream mapping, source timestamps, clip order, models, GPU admission, and worker concurrency.
+- **Important output caveat:** A different libx264 thread count can change MP4 bytes and may produce small decoded-pixel differences because encoder scheduling/rate-control decisions can differ. The implementation does not claim byte-identical or pixel-identical output. Transcript/clip decisions/subtitle timing/layout should remain unchanged; encode quality must be compared perceptually and against the existing quality expectations before keeping the setting.
+- **Coverage boundary:** Remotion's Node-managed renderer FFmpeg subprocess is separate and is not controlled by this Python launch policy. It is not the normal automatic clip-generation path.
+- **Validation status:** Focused unit tests have been added, but have not been run here. CI, packaged Windows build, Windows validation, and real before/after CPU/render measurements have intentionally been left for the user to monitor. No claim is made that the PC has been benchmarked.
+- **Rollback:** Revert the implementation commits for `ffmpeg_threads.py` and the call-site integrations. Keep the audit record and change this decision's status to reverted if rolling back.
 
 ### Decision protocol
 
@@ -183,7 +215,7 @@ For any change that touches processing or scheduling, compare:
 - Decoded video-frame hashes (or the existing decoded-frame MD5 comparison method) and audio-stream hashes.
 - Whether all expected output files are created and playable, with no missing/partial artifacts.
 
-A whole-file hash can change because of container metadata even when decoded media is identical. For media parity, compare decoded video frames and audio content, not only the final MP4 file hash.
+A whole-file hash can change because of container metadata even when decoded media is identical. For stream-copy and decoder/filter-only checks, compare decoded video frames and audio content, not only the final MP4 file hash. Because Decision 2 also limits libx264 encoder threading, do not require exact decoded-frame hashes for newly encoded outputs. Compare the same scenes with PSNR/SSIM or VMAF where available and visually review any material outliers; keep the existing codec, preset, CRF, and pixel format fixed.
 
 For performance, record the same measurements before and after:
 
@@ -215,6 +247,8 @@ Capture one normal cold/warm startup and one representative raw-video generation
 - [TransNetV2 device selection and fallback](../../scene_detection.py#L10-L39) and [GPU decode constraints](../../gpu_decode.py#L14-L34)
 - [FFmpeg encoder defaults and opt-in NVENC behavior](../../ffmpeg_utils.py#L1-L9) and [encoder selection](../../ffmpeg_utils.py#L192-L213)
 - [Existing POSIX FFmpeg thread-cap wrapper](../../bin/ffmpeg)
+- [Shared desktop FFmpeg policy and launch wrappers](../../ffmpeg_threads.py)
+- [Focused thread-policy tests](../../tests/test_ffmpeg_threads.py)
 - [Windows child-process priority mapping](../../platform_compat.py#L28-L36)
 - [Packaged Windows managed PATH](../../desktop/src-tauri/src/supervisor.rs#L430-L481)
 - [Three supervised service launches and log redirection](../../desktop/src-tauri/src/supervisor.rs#L547-L725)
@@ -226,4 +260,4 @@ Capture one normal cold/warm startup and one representative raw-video generation
 
 ---
 
-**Current implementation status:** Decision 1 is implemented on this branch and documented above. No processing defaults, thread counts, concurrency limits, GPU settings, startup checks, or rendering code have been changed. The only runtime code change hides the three supervised Windows service consoles. Windows build/CI and packaged-app launch validation remain pending.
+**Current implementation status:** Decisions 1 and 2 are implemented on this branch and documented above. Decision 1 hides the three supervised Windows service consoles. Decision 2 applies configurable decoder/filter limits to the Python FFmpeg CLI paths and desktop-only video encoder limits to libx264. No clip-worker count, job concurrency, GPU admission, model, codec, preset, CRF, filtergraph, or clip-selection setting has been changed. CI, packaged Windows build/validation, and real performance/media-quality measurements remain pending.
