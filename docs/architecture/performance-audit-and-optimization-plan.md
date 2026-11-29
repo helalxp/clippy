@@ -77,7 +77,7 @@ For each FFmpeg CLI invocation covered by the Python application:
 - Add video decoder `-threads:v N` immediately before each input unless the caller already supplied `-threads` or `-threads:v` for that input.
 - Add `-filter_threads N` and `-filter_complex_threads N` only when the caller has not supplied those options.
 - Add video encoder `-threads:v N` to the existing libx264 encoder argument builder and the two manual libx264 call sites in `main.py`. NVENC is not given a CPU encoder-thread limit.
-- Stream-copy/mux operations do not get an encoder option because they do not encode video. FFprobe is not modified.
+- Stream-copy/mux operations do not get an encoder option because they do not encode video. FFprobe is not modified. The existing POSIX `bin/ffmpeg` wrapper now recognizes the scoped `-threads:v` input option as an existing decoder cap, avoiding duplicate generic `-threads` arguments when the shared helper and wrapper are both active.
 
 Coverage includes the main generator, GPU and CPU retry paths, scene/reframe analysis, frame sampling, active-speaker analysis, subtitles and hooks (through `gpu_decode.run`), editor rendering/recuts, transcription audio extraction, reference-template analysis, SaaSShorts, and Community Highlights capture/assembly. Existing codec, preset, CRF, pixel format, filtergraph, stream mapping, timestamps, model, clip worker count, and GPU selection settings remain unchanged.
 
