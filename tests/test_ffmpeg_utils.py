@@ -314,5 +314,15 @@ def test_wrapper_keeps_what_the_caller_set(tmp_path):
 
 
 @pytest.mark.parametrize("threads", [None, "", "0", "auto"])
+def test_wrapper_respects_video_scoped_decoder_thread_option(tmp_path):
+    argv = _wrapped(tmp_path, "2", "-threads:v", "1", "-i", "a.mp4",
+                    "-filter_threads", "1", "-threads:v", "2", "-i", "b.mp4",
+                    "out.mp4")
+    assert argv == ["-filter_complex_threads", "2",
+                    "-threads:v", "1", "-i", "a.mp4",
+                    "-filter_threads", "1", "-threads:v", "2", "-i", "b.mp4",
+                    "out.mp4"]
+
+
 def test_wrapper_is_a_passthrough_when_unset(tmp_path, threads):
     assert _wrapped(tmp_path, threads, "-i", "a.mp4", "x y.mp4") == ["-i", "a.mp4", "x y.mp4"]
