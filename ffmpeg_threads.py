@@ -26,10 +26,10 @@ def ffmpeg_thread_limit() -> int:
       - positive integer: use that limit in any runtime
       - 0: disable the limits, preserving the historical behavior
 
-    The desktop default reserves roughly half the logical CPU capacity for
-    foreground work by dividing logical processors across twice the configured
-    clip-worker count. The automatic per-pool value is deliberately capped at
-    two; this is a guardrail, not a claim that FFmpeg can never saturate a PC.
+    The desktop default divides logical processors by twice the configured
+    clip-worker count and clamps the per-pool value to 1-2. Since each FFmpeg
+    process can have several active pools and multiple clip workers overlap,
+    this is a conservative per-pool guardrail, not a hard system-wide CPU quota.
     """
     override = os.environ.get("FFMPEG_THREADS")
     if override is not None:
@@ -131,6 +131,3 @@ def popen_ffmpeg(command: Sequence[Any], *args: Any, **kwargs: Any) -> subproces
     return subprocess.Popen(prepare_ffmpeg_command(command), *args, **kwargs)
 
 
-def check_output_ffmpeg(command: Sequence[Any], *args: Any, **kwargs: Any) -> Any:
-    """Run FFmpeg and return stdout, matching subprocess.check_output semantics."""
-    return subprocess.check_output(prepare_ffmpeg_command(command), *args, **kwargs)
