@@ -184,10 +184,16 @@ Items not explicitly marked complete below remain **pending user approval**. No 
 - **Encoder coverage:** `video_encode_args()` adds a video-only encoder thread limit for software libx264 in desktop mode. The manual libx264 paths in source trimming and custom watermarking use the same option. NVENC is not limited as a CPU encoder.
 - **Automatic default:** `max(1, min(2, floor(logical_cpu_count / (2 * max(CLIP_WORKERS, 1)))))`, where `CLIP_WORKERS` remains 6 by default. The policy does not change `CLIP_WORKERS`.
 - **Override:** Positive `FFMPEG_THREADS` sets the thread count; `FFMPEG_THREADS=0` disables the cap. Automatic defaults apply only to packaged desktop mode. Non-desktop encoder scheduling remains unchanged.
+- **Diagnostics:** The helper emits low-noise `[ffmpeg-threads]` records to the Python process stdout, which is already captured in Clippy's backend/job logs:
+  - `policy`: mode, source (`auto`, `override`, or disabled reason), effective per-pool thread count, logical CPU count, and clip-worker count. Written once per Python process when the first FFmpeg command/encoder policy is evaluated.
+  - `encoder`: confirms the effective video thread count requested for software `libx264`. Written on first use and every 50th request.
+  - `command`: confirms the FFmpeg argv normalizer saw the command and shows the number of inputs, decoder limits added/preserved, and whether each filter limit was added. Written for the first three commands and every 50th command.
+  - `summary`: per-process totals for commands seen/limited, decoder limits added/preserved, filter limits added, and x264 encoder-limit requests. Written at Python process exit.
+  - Logs intentionally exclude executable paths, media filenames, full arguments, filter text, and user content. The records demonstrate the policy/arguments applied; ordinary FFmpeg exit/errors and job success logs remain the evidence of execution success.
 - **Preserved:** Codec selection, x264/NVENC selection, preset, CRF, pixel format, audio options, FFmpeg filtergraphs, stream mapping, source timestamps, clip order, models, GPU admission, and worker concurrency.
 - **Important output caveat:** A different libx264 thread count can change MP4 bytes and may produce small decoded-pixel differences because encoder scheduling/rate-control decisions can differ. The implementation does not claim byte-identical or pixel-identical output. Transcript/clip decisions/subtitle timing/layout should remain unchanged; encode quality must be compared perceptually and against the existing quality expectations before keeping the setting.
 - **Coverage boundary:** Remotion's Node-managed renderer FFmpeg subprocess is separate and is not controlled by this Python launch policy. It is not the normal automatic clip-generation path.
-- **Validation status:** Focused unit tests have been added, but have not been run here. CI, packaged Windows build, Windows validation, and real before/after CPU/render measurements have intentionally been left for the user to monitor. No claim is made that the PC has been benchmarked.
+- **Validation status:** Focused unit tests now cover policy selection, command normalization, overrides, Windows byte argv, and sanitized diagnostic output, but have not been run here. CI, packaged Windows build, Windows validation, and real before/after CPU/render measurements have intentionally been left for the user to monitor. No claim is made that the PC has been benchmarked.
 - **Rollback:** Revert the implementation commits for `ffmpeg_threads.py` and the call-site integrations. Keep the audit record and change this decision's status to reverted if rolling back.
 
 ### Decision protocol
@@ -227,6 +233,29 @@ For performance, record the same measurements before and after:
 
 A candidate change is accepted only if output parity holds and it improves the agreed user-visible metric without introducing failures. If it makes a full job slower in exchange for lower PC load, present that measured trade-off and ask before keeping it.
 
+
+
+### Runtime log verification for decision 2
+
+During a packaged desktop generation run, inspect `%LOCALAPPDATA%\\Clippy\\logs\\backend.log`. Search for `[ffmpeg-threads]`.
+
+Expected examples (actual counts and thread value depend on the PC):
+
+```text
+[ffmpeg-threads] policy mode=desktop source=auto threads=1 logical_cpus=16 clip_workers=6 scope=video-decoder+filters+desktop-libx264-encoder
+[ffmpeg-threads] encoder kind=libx264 scope=video threads=1
+[ffmpeg-threads] command number=1 inputs=1 limit=1 decoder_added=1 decoder_preserved=0 filter_added=1 complex_filter_added=1
+[ffmpeg-threads] summary commands_seen=12 commands_limited=12 decoder_limits_added=12 decoder_limits_preserved=0 filter_limits_added=12 complex_filter_limits_added=9 encoder_limits_requested=7
+```
+
+Interpretation:
+- `source=auto` means the desktop CPU/worker formula selected the value. `source=override` means `FFMPEG_THREADS` supplied it. A disabled source with `threads=0` means no cap is applied.
+- On each limited command, `decoder_added` should normally match the number of video inputs without an existing caller-specified decoder thread option. `filter_added=1` and `complex_filter_added=1` mean the policy inserted those global options; zero means the caller had already specified them or the policy was disabled.
+- A non-zero summary with `commands_limited` confirms FFmpeg command lines passed through the normalizer. `encoder_limits_requested` confirms the x264 encoder helper was called, not that NVENC was modified.
+- No `[ffmpeg-threads]` line means either the Python FFmpeg path has not been invoked in that process, or that process is not using this branch/build. The backend log may also show the job's captured output prefixed with `[Job Output]`.
+
+The summary is per Python process. A short-lived `main.py` job prints its summary when it exits. The long-lived backend process prints its summary only when it exits, but emits the policy and sampled command records while running.
+
 ## 9. Baseline collection locations
 
 Packaged Windows logs are expected under:
@@ -248,7 +277,7 @@ Capture one normal cold/warm startup and one representative raw-video generation
 - [FFmpeg encoder defaults and opt-in NVENC behavior](../../ffmpeg_utils.py#L1-L9) and [encoder selection](../../ffmpeg_utils.py#L192-L213)
 - [Existing POSIX FFmpeg thread-cap wrapper](../../bin/ffmpeg)
 - [Shared desktop FFmpeg policy and launch wrappers](../../ffmpeg_threads.py)
-- [Focused thread-policy tests](../../tests/test_ffmpeg_threads.py)
+- [Focused thread-policy and diagnostic tests](../../tests/test_ffmpeg_threads.py)
 - [Windows child-process priority mapping](../../platform_compat.py#L28-L36)
 - [Packaged Windows managed PATH](../../desktop/src-tauri/src/supervisor.rs#L430-L481)
 - [Three supervised service launches and log redirection](../../desktop/src-tauri/src/supervisor.rs#L547-L725)
