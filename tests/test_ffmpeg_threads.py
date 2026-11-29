@@ -51,8 +51,8 @@ def test_prepare_adds_decoder_and_filter_limits_for_each_input(monkeypatch):
         "-filter_threads", "2",
         "-filter_complex_threads", "2",
         "-y",
-        "-threads", "2", "-i", "input.mp4",
-        "-threads", "2", "-i", "logo.png",
+        "-threads:v", "2", "-i", "input.mp4",
+        "-threads:v", "2", "-i", "logo.png",
         "-filter_complex", "[0:v][1:v]overlay",
         "-c:v", "libx264", "out.mp4",
     ]
@@ -75,7 +75,7 @@ def test_prepare_preserves_existing_thread_options(monkeypatch):
     assert prepared[prepared.index("-i") - 2:prepared.index("-i")] == ["-threads", "5"]
 
     second_input = prepared.index("-i", prepared.index("-i") + 1)
-    assert prepared[second_input - 2:second_input] == ["-threads", "2"]
+    assert prepared[second_input - 2:second_input] == ["-threads:v", "2"]
     assert prepared[-3:] == ["-threads", "4", "out.mp4"]
 
 
@@ -96,7 +96,7 @@ def test_prepare_supports_absolute_windows_executable_and_bytes(monkeypatch):
         b"-filter_threads", b"1",
         b"-filter_complex_threads", b"1",
     ]
-    assert prepared[5:8] == [b"-threads", b"1", b"-i"]
+    assert prepared[5:8] == [b"-threads:v", b"1", b"-i"]
 
 
 def test_run_ffmpeg_passes_normalized_argv_to_subprocess(monkeypatch):
