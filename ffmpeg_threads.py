@@ -104,8 +104,8 @@ def prepare_ffmpeg_command(command: Sequence[Any]) -> list[Any]:
     for item in argv[1:]:
         text = _as_text(item)
         if text == "-i":
-            if "-threads" not in pending_input_options:
-                normalized.extend((flag("-threads"), flag(value)))
+            if "-threads" not in pending_input_options and "-threads:v" not in pending_input_options:
+                normalized.extend((flag("-threads:v"), flag(value)))
             normalized.append(item)
             pending_input_options = []
         else:
@@ -118,7 +118,7 @@ def prepare_ffmpeg_command(command: Sequence[Any]) -> list[Any]:
 def encoder_thread_args() -> list[str]:
     """Return the libx264 output-thread option, or an empty list when disabled."""
     threads = ffmpeg_thread_limit()
-    return ["-threads", str(threads)] if threads > 0 else []
+    return ["-threads:v", str(threads)] if threads > 0 else []
 
 
 def run_ffmpeg(command: Sequence[Any], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess:
