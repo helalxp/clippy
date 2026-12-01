@@ -173,3 +173,38 @@ def test_sample_frames_falls_back_to_ffmpeg_when_opencv_reads_nothing(tmp_path, 
 
     assert len(out) == 3
     assert all(j[:2] == b"\xff\xd8" for j in out)  # JPEG
+
+
+def test_ffmpeg_frame_fallback_uses_thread_aware_runner(monkeypatch):
+    """The AV1 fallback must use the shared FFmpeg wrapper when enabled."""
+    import subprocess
+
+    import cv2
+    import ffmpeg_threads
+    import numpy as np
+
+    monkeypatch.setenv("FFMPEG_THREADS", "2")
+    commands = []
+
+    def fake_run(command, **kwargs):
+        if str(command[0]).lower().endswith("ffprobe"):
+            return subprocess.CompletedProcess(command, 0, stdout="60")
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=b"fake-image")
+
+    monkeypatch.setattr(ffmpeg_threads.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        cv2, "imdecode",
+        lambda _data, _flags: np.zeros((2, 2, 3), dtype=np.uint8),
+    )
+
+    frames = layout_picker._ffmpeg_frames("sample.mp4", n=2)
+
+    assert len(frames) == 2
+    assert len(commands) == 2
+    for command in commands:
+        assert command[0] == "ffmpeg"
+        assert command[command.index("-filter_threads") + 1] == "2"
+        assert command[command.index("-filter_complex_threads") + 1] == "2"
+        input_index = command.index("-i")
+        assert command[input_index - 2:input_index] == ["-threads:v", "2"]
