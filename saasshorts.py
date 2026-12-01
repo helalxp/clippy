@@ -19,6 +19,7 @@ import time
 import subprocess
 
 from ffmpeg_utils import video_encode_args, DELIVERY, mark_ai_generated
+from ffmpeg_threads import run_ffmpeg
 import httpx
 from urllib.parse import urljoin
 from typing import Optional, List, Dict, Callable
@@ -1027,7 +1028,7 @@ def generate_broll(
         output_path,
     ]
 
-    subprocess.run(cmd, check=True, capture_output=True)
+    run_ffmpeg(cmd, check=True, capture_output=True)
 
     # Cleanup temp image
     if os.path.exists(img_path):
@@ -1050,7 +1051,7 @@ def _get_media_duration(path: str) -> float:
         path,
     ]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = run_ffmpeg(cmd, capture_output=True, text=True)
         output = result.stdout.strip()
         if output:
             return float(output)
@@ -1211,7 +1212,7 @@ def composite_video(
             "-c:a", "aac", "-b:a", "128k",
             output_path,
         ]
-        subprocess.run(cmd, check=True)
+        run_ffmpeg(cmd, check=True)
         print(f"[SaaSShorts] ✅ Final video (simple): {output_path}")
         return output_path
 
@@ -1302,7 +1303,7 @@ def composite_video(
         output_path,
     ]
 
-    subprocess.run(cmd, check=True)
+    run_ffmpeg(cmd, check=True)
     print(f"[SaaSShorts] ✅ Final video (composite): {output_path}")
     return output_path
 

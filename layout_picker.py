@@ -44,6 +44,8 @@ by hand wins: this only ever ADDS, so an explicit choice is never overridden.
 import json
 import os
 
+from ffmpeg_threads import run_ffmpeg
+
 # AUTO_LAYOUT=1 decides and applies. AUTO_LAYOUT=shadow decides, logs, and
 # applies NOTHING: the render is byte-for-byte what it would have been.
 #
@@ -152,7 +154,7 @@ def _ffmpeg_frames(video_path, n):
     frames = []
     for i in range(n):
         try:
-            r = subprocess.run(
+            r = run_ffmpeg(
                 ["ffmpeg", "-v", "error", "-ss", f"{i * duration / n:.3f}",
                  "-i", video_path, "-frames:v", "1", "-c:v", "png",
                  "-f", "image2pipe", "-"],

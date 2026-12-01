@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .streamlink_capture import ResolvedLiveStream, resolve_live_stream
+from ffmpeg_threads import prepare_ffmpeg_command
+
 from .diagnostics import BoundedStderrTail, log_event
 
 
@@ -307,7 +309,7 @@ class RollingCapture:
             args[0] = ffmpeg
             try:
                 process = self._popen(
-                    args,
+                    prepare_ffmpeg_command(args),
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,

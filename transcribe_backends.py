@@ -34,6 +34,7 @@ import threading
 import time
 
 from platform_compat import acquire_file_lock, release_file_lock
+from ffmpeg_threads import run_ffmpeg
 from subtitles import (
     get_whisper_config,
     WHISPER_TRANSCRIBE_PARAMS,
@@ -397,8 +398,8 @@ def _extract_wav(media_path):
         "ffmpeg", "-y", "-loglevel", "error", "-i", media_path,
         "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav_path,
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.PIPE, timeout=1800)
+    run_ffmpeg(cmd, check=True, stdout=subprocess.DEVNULL,
+               stderr=subprocess.PIPE, timeout=1800)
     return wav_path
 
 
