@@ -68,7 +68,7 @@ class TestHeartbeat:
 
 class TestResumeScan:
     @pytest.mark.parametrize("billing", [False, True])
-    def test_proxy_budget_is_checked_only_for_hosted_resume(self, out, monkeypatch, billing):
+    def test_resume_preserves_local_proxy_without_cloud_ledger(self, out, monkeypatch, billing):
         from types import SimpleNamespace
 
         _manifest(out, "j1")
@@ -86,10 +86,10 @@ class TestResumeScan:
         monkeypatch.setattr(app_module, "BILLING_ENABLED", billing)
         monkeypatch.setenv("PROXY_URL", "http://proxy.example")
         app_module._resume_interrupted_jobs()
-        assert bool(calls) is billing
+        assert calls == []
         job = app_module.jobs["j1"]
         assert job["status"] == "queued"
-        assert job["env"].get("PROXY_URL") == (None if billing else "http://proxy.example")
+        assert job["env"].get("PROXY_URL") == "http://proxy.example"
 
     def test_busy_elsewhere_is_skipped_but_reservation_kept(self, out):
         _manifest(out, "j1", instance="other", heartbeat=time.time())

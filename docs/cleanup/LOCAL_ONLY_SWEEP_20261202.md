@@ -66,3 +66,7 @@ Removed the hosted account-erasure disk callback and the hosted upgrade/unwaterm
 ## Hosted job callbacks
 
 Removed unreachable hosted R2 archive/edit callbacks, Autopilot completion, managed completion emails and alerts, and hosted reservation settlement from the job lifecycle. Local Library archiving, job retry, standalone webhook handling and proxy accounting remain. Removed or adjusted tests specific to deleted hosted callbacks while retaining local retry and Library coverage. Focused tests: 63 passed. Backend suite: 1,453 passed, 32 skipped, one warning; MCP stdio excluded. The lower count includes removed hosted-only tests. Hosted cloud source and billing branches still remain, and no installer was rebuilt.
+
+## Hosted proxy accounting removal
+
+Removed cloud proxy-ledger calls from job resume and output handling, managed proxy cost alerts and the unused hosted source-URL helper. Local proxy byte diagnostics and configured proxy use remain. Focused proxy/retry/resume checks: 52 passed. Backend suite: 1,451 passed, 32 skipped, one warning; MCP stdio excluded. A prior run stopped on an obsolete hosted-budget assertion; it was updated to check local proxy preservation and the rerun passed. Cloud source, other backend billing branches, dashboard billing remnants, and installer validation remain outstanding.

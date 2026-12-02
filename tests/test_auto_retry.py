@@ -29,7 +29,6 @@ def env(tmp_path, monkeypatch):
     async def noop(*args, **kwargs):
         return None
     monkeypatch.setattr(app_module, "_notify_job_webhook", noop)
-    monkeypatch.setattr(app_module, "_track_proxy_usage", noop)
     monkeypatch.setattr(app_module, "_enqueue_job",
                         lambda job_id, priority=2: calls["enqueued"].append((job_id, priority)))
     return root, calls

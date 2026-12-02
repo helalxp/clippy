@@ -1297,21 +1297,8 @@ def _resume_interrupted_jobs() -> set:
                 keep_reservations.discard(str(reservation_id))  # let the sweep refund it
             continue
 
-        # Rebuild env from scratch — the manifest holds no secrets. Managed
-        # (cloud) jobs get the server key; self-host falls back to its env key.
+        # Rebuild the environment without storing secrets in the manifest.
         env = child_env()
-        if BILLING_ENABLED:
-            try:
-                from cloud import proxy_ledger as _pl
-                if _pl.budget_exceeded_sync():
-                    env.pop("PROXY_URL", None)  # daily paid-proxy budget hit
-            except Exception:
-                pass
-        if BILLING_ENABLED and user_id is not None:
-            try:
-                env["GEMINI_API_KEY"] = managed_keys.gemini_key()
-            except Exception:
-                pass
         if m.get("watermark"):
             env["WATERMARK"] = "1"
         else:
@@ -1860,50 +1847,10 @@ async def process_queue():
 
 # Monthly proxy bandwidth counter (in-memory; an alert threshold, not a bill —
 # losing it on a deploy just means the alert re-arms from 0 mid-month).
-_proxy_month = {"month": None, "bytes": 0, "alerted": False}
-PROXY_ALERT_GB = 100
 
 
-def _job_source_url(job) -> Optional[str]:
-    """The ``-u`` argument of the job's main.py command, if it was a URL job."""
-    cmd = list((job or {}).get('cmd') or [])
-    # The command is ``python -u main.py -u <url>``: skip past the script
-    # name first or the interpreter's own ``-u`` flag is what gets matched.
-    start = next((i + 1 for i, a in enumerate(cmd) if str(a).endswith('main.py')), 0)
-    for i in range(start, len(cmd) - 1):
-        if cmd[i] in ('-u', '--url'):
-            return cmd[i + 1]
-    return None
 
 
-async def _track_proxy_usage(job_id):
-    job = jobs.get(job_id) or {}
-    # Durable trail + Telegram page whenever the per-GB proxy carried bytes
-    # (cloud mode only: self-host has no DB and pays nobody per GB).
-    if BILLING_ENABLED and job.get('proxy_route'):
-        try:
-            from cloud import proxy_ledger as _pl
-            await _pl.record_download(job_id, job.get('proxy_route'), _job_source_url(job))
-        except Exception as e:
-            print(f"⚠️ proxy ledger failed for {job_id}: {e}")
-    nbytes = job.get('proxy_bytes') or 0
-    if not nbytes:
-        return
-    month = datetime.now(timezone.utc).strftime("%Y-%m")
-    if _proxy_month["month"] != month:
-        _proxy_month.update(month=month, bytes=0, alerted=False)
-    _proxy_month["bytes"] += nbytes
-    gb = _proxy_month["bytes"] / 1e9
-    if gb >= PROXY_ALERT_GB and not _proxy_month["alerted"] and _alerts:
-        _proxy_month["alerted"] = True
-        try:
-            await _alerts.send_admin_alert(
-                "Proxy bandwidth threshold",
-                f"Managed downloads have used {gb:.1f} GB of proxy bandwidth in {month} "
-                f"(threshold {PROXY_ALERT_GB} GB). Review free-plan usage.",
-            )
-        except Exception as e:
-            print(f"⚠️ Proxy alert failed: {e}")
 
 
 async def run_job_wrapper(job_id):
@@ -1969,7 +1916,6 @@ async def run_job_wrapper(job_id):
                 if final_status == "failed" else None,
             )
         await _notify_job_webhook(job_id)
-        await _track_proxy_usage(job_id)
         # Always release semaphore and mark queue task done
         _running_jobs.discard(job_id)
         concurrency_semaphore.release()
@@ -2557,16 +2503,6 @@ def enqueue_output(out, job_id):
                         pass
                     continue
                 if decoded_line.startswith("PROXY_ROUTE="):
-                    # Which download attempt won and why the free ones failed;
-                    # persisted at job end (cloud/proxy_ledger). Not shown to clients.
-                    if BILLING_ENABLED:
-                        try:
-                            from cloud import proxy_ledger as _pl
-                            route = _pl.parse_route_line(decoded_line)
-                            if route is not None and job_id in jobs:
-                                jobs[job_id]['proxy_route'] = route
-                        except Exception:
-                            pass
                     continue
                 print(f"📝 [Job Output] {decoded_line}")
                 if job_id in jobs:
