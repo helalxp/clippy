@@ -55,3 +55,7 @@ The owner reported that the local installer installed and launched and clip gene
 The inspected local application payload had empty Twitch and Google OAuth configuration because the three build environment variables were absent. GitHub release and validation workflows supply `CLIPPY_TWITCH_CLIENT_ID`, `CLIPPY_GOOGLE_OAUTH_CLIENT_ID`, and `CLIPPY_GOOGLE_OAUTH_CLIENT_SECRET` from Actions variables. Their presence was confirmed via authenticated GitHub CLI without displaying values. A local build can load them into its process environment; never print or commit values. Actual provider authentication and chat still require testing in a configured installer.
 
 Community Highlights was unmounted on tab navigation, losing monitor state. The screen is now retained after first visit and hidden on other tabs; generated-result navigation waits until the screen is visible. The dashboard regression suite and build passed; the installed app must be rebuilt and the owner should verify tab switching and real chat. Package/lockfile names were changed to Omniclips to remove legacy build-log names; preserve legal attribution and compatibility paths.
+
+## Local-only sweep (2026-12-02)
+
+See `LOCAL_ONLY_SWEEP_20261202.md` for the current inventory, confirmed orphan removals, remaining hosted/publishing dependencies, and validation. The sweep is in progress; a new installer must be built after these changes.

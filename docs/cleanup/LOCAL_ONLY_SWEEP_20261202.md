@@ -1,0 +1,24 @@
+# Local-only and dead-code sweep — 2026-12-02
+
+Scope: initial pass on the local `cleanup/fresh-start-mainline` working tree. This is an inventory and targeted cleanup, not proof that every outbound path or unused file has been found. Preserve user data and review callers before further deletion.
+
+## Removed in this pass
+
+- `dashboard/src/components/SocialAnalyticsCard.jsx`: no application imports or callers remained. It displayed social post metrics, not product telemetry.
+- `panel_layout.py` and `tests/test_panel_layout.py`: experimental, disabled by default, with no production imports, configuration callers, or calls to its exported detector. Its tests exercised only the orphaned experiment. The source and tests remain recoverable from Git history if multi-person panel layouts are revisited. Existing split and screencast layouts remain.
+
+## Remaining classifications and next steps
+
+1. **Hosted backend and product analytics:** `app.py` still has many conditional billing/cloud branches, and `cloud/analytics.py` and its billing/account callers remain in repository source. Managed desktop forces billing off and `prepare-payload.ps1` stages root Python files and selected directories rather than `cloud/`, but this is not a complete outbound audit. Trace and remove hosted branches in coherent slices, add local-mode regression tests, then verify the actual new payload. Do not mistake social post metrics for product telemetry.
+2. **Publishing and social analytics:** Publishing Studio, `ResultCard.jsx`, `ScheduleWeekModal.jsx`, and `/api/social/*` still invoke Upload-Post, including posting/scheduling. Social analytics endpoints and `social_metrics.py` remain; `_social_analytics_auth` also supports scheduled-post routes. The owner deferred publishing, so isolate its UI and routes together, trace shared helpers and tests, and document any intentionally retained integration before removing it. Do not remove shared auth helpers blindly.
+3. **Hosted account remnants:** `CancelPlanModal.jsx` and `DeleteAccountCard.jsx` have no dashboard callers, but hosted cloud tests directly inspect their shared reason lists. Remove with the associated hosted workflow and tests rather than breaking the suite piecemeal. Existing `cloud/` carries separate license/provenance considerations; keep required notices.
+4. **Old integrations and docs:** `examples/n8n/` and `skills/openshorts/` still describe an inherited hosted API and social analytics. Audit references and retire or isolate these obsolete integration examples, with historical source recoverable from Git. `desktop/README.md` still describes old Docker/release assumptions and needs a current local prototype rewrite.
+5. **Docker and bind settings:** Docker infrastructure was removed, but renderer host configuration and a test still support an explicit wildcard bind. Desktop supervisor sets loopback explicitly; trace all non-desktop consumers before removing the configuration or test. Comments referring to Docker are not proof that the code itself is dead.
+6. **Network boundary:** Community Highlights intentionally contacts Twitch and Google for user-authorized sign-in, chat and stream capture. Other local generation, model, update and explicit publishing providers require a separate inventory. Verify requests and bundled payload; no blanket claim of offline operation or zero telemetry has been established.
+7. **Data and package validation:** Preserve `library/`, settings, credentials, models and outputs. The currently running/last built installer may predate this sweep; build and validate a fresh package after the remaining source changes, and retain the owner's separate Community Highlights retest.
+
+## Validation for this pass
+
+- Dashboard: 22 tests passed and production build succeeded.
+- Focused Python split-layout, layout-picker, screencast-layout and local-storage-boundary suite: 83 passed.
+- These source checks do not verify an installer rebuilt after this pass or prove every feature works.
