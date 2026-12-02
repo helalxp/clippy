@@ -160,7 +160,19 @@ The repository still contains alembic.ini, alembic/, cloud deployment configurat
 
 Deferred UI must be labelled Under investigation and must not imply that the incomplete workflow is currently available. Preserve useful implementation only when it can be isolated safely from the v1 execution path.
 
-## 8. Phase 1 result and next gate
+## 8. Phase 1 owner decisions and working model
+
+### Licensing direction
+
+- **Ultralytics / YOLO:** keep the current dependency for now. The AGPL-3.0 finding remains documented as an unresolved commercial-distribution risk. Do not replace YOLO or purchase an Enterprise licence in this phase. Revisit before commercial distribution.
+- **Remotion:** retain the pinned 4.0.447 renderer for local/customer-local rendering on a provisional basis. The owner reports an organization size of up to three people. Verify the exact v4 eligibility definition for the legal entity that distributes Clippy and obtain written confirmation that bundling the renderer and customer-local renders are covered.
+- **Rendering model:** local. This does not authorize introducing hosted rendering or a Clippy-operated rendering service.
+
+### Branch and review model
+
+Use one long-lived cleanup branch (`cleanup/phase-1-contracts-provenance`) and one consolidated PR for the complete cleanup effort. Each completed phase should be a separate, reviewable commit on that branch. Do not create phase-specific branches or PRs. Older branches must be inspected for unique work before retirement.
+
+## 9. Phase 1 result and next gate
 
 Verified current-main facts are recorded here. The source map is not a deletion authorization.
 
@@ -171,4 +183,4 @@ Phase 2 must first:
 4. Add focused regression tests for the process boundary and local behavior.
 5. Record the results before Phase 3 removes cloud source and dependencies.
 
-No product source changes are part of Phase 1.
+No product source changes are part of Phase 1. The next phase must re-audit the current `main` implementation and tests before adopting any older cleanup-branch code.
