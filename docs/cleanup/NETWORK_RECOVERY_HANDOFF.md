@@ -29,3 +29,7 @@ Protected job workspaces use `.library-archive-pending`. Library listing, detail
 - A new payload/installer containing these changes has not been built or tested. Rebuild it, verify the produced artifact and checksum, then test installation, real generation, failed archive retry (including restart and retained-source failure), Library deletion guard, and Community Highlights login/chat. The owner may monitor a build and install it. Run packaged runtime/Pester checks against the new artifact rather than reusing evidence for an older payload. The MCP stdio test remains unverified.
 
 A Windows installer build was started from commit `ccb7661` after these checks. Its result was not known when recorded. Live log: `D:\C Drive User Data\.codex\.chatgpt-projects\g-p-6adfbbd979248191a105d59cf9dbce23\omniclips-windows-build.log`; result marker: `omniclips-windows-build-result.txt` in the same directory. Expected installer output: `D:\openshorts\desktop\src-tauri\target\release\bundle\nsis`. Verify success, timestamp, and the packaged tests before claiming acceptance.
+
+## Release candidate PR
+
+Candidate version `0.3.6-rc.1` is synchronized across the six application version files on branch `cleanup/omniclips-0.3.6-rc1`. This is a review candidate, not a published release. The preceding installer build used version `0.3.5` and does not validate this candidate. Rebuild and validate the exact candidate before tagging or publishing. The owner paused further cloud/billing removal; existing source and known limitations remain documented above.
