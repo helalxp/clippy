@@ -12,6 +12,12 @@ def _module_tree(path):
     return ast.parse((ROOT / path).read_text(encoding="utf-8"))
 
 
+def test_tauri_supervisor_forces_local_billing_mode():
+    source = (ROOT / "desktop/src-tauri/src/supervisor.rs").read_text(encoding="utf-8")
+    assert '.env("CLIPPY_DESKTOP_MODE", "1")' in source
+    assert '.env("BILLING_ENABLED", "0")' in source
+
+
 def test_desktop_mode_overrides_hosted_billing_flag():
     import app
 
