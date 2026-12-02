@@ -55,7 +55,8 @@ from community_highlights.api import (
 from community_highlights.capture_sessions import capture_sessions
 from community_highlights.diagnostics import log_event as community_log_event
 
-load_dotenv()
+if not _DESKTOP_MODE:
+    load_dotenv()
 
 # Constants
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", "uploads")

@@ -13,7 +13,8 @@ from pydantic import BaseModel
 from clip_selection import (clip_count_targets, clip_duration_bounds,
                             lookup_model_prices)
 
-load_dotenv()
+if os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower() not in ("1", "true", "yes"):
+    load_dotenv()
 
 
 # --- Structured output schemas (passed as response_schema so the API

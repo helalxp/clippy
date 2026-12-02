@@ -2,6 +2,7 @@
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +11,28 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _module_tree(path):
     return ast.parse((ROOT / path).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("path", ["app.py", "main.py", "quality_probe.py", "gemini_worker.py"])
+@pytest.mark.parametrize("desktop,expected", [("1", False), ("true", False), ("0", True)])
+def test_dotenv_is_loaded_only_outside_desktop(path, desktop, expected):
+    tree = _module_tree(path)
+    guard = next(
+        node for node in tree.body
+        if isinstance(node, ast.If)
+        and any(isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+                and child.func.id == "load_dotenv" for child in ast.walk(node))
+    )
+    calls = []
+    environment = {"CLIPPY_DESKTOP_MODE": desktop, "GEMINI_API_KEY": "local-key"}
+    namespace = {
+        "os": SimpleNamespace(environ=environment),
+        "_DESKTOP_MODE": desktop.strip().lower() in ("1", "true", "yes"),
+        "load_dotenv": lambda: calls.append(True),
+    }
+    exec(compile(ast.Module(body=[guard], type_ignores=[]), path, "exec"), namespace)
+    assert bool(calls) is expected
+    assert environment["GEMINI_API_KEY"] == "local-key"
 
 
 def test_python_desktop_guard_precedes_dotenv_and_imports():
