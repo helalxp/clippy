@@ -12,6 +12,31 @@ class GeminiReferenceAnalysisError(RuntimeError):
     pass
 
 
+def _gemini_report_schema():
+    """Omit fields unsupported by the Gemini responseSchema API.
+
+    Keep the local report model strict; only the schema sent to Gemini is
+    relaxed. The response is always validated against ReferenceStyleReport.
+    """
+    from google.genai import types
+    from google.genai._transformers import t_schema
+
+    schema = t_schema(None, ReferenceStyleReport).model_dump(by_alias=True, exclude_none=True)
+
+    def remove_unsupported(value):
+        if isinstance(value, dict):
+            return {
+                key: remove_unsupported(item)
+                for key, item in value.items()
+                if key not in {"additionalProperties", "additional_properties"}
+            }
+        if isinstance(value, list):
+            return [remove_unsupported(item) for item in value]
+        return value
+
+    return types.Schema.model_validate(remove_unsupported(schema))
+
+
 class GeminiReferenceAnalyzer:
     """Analyze sampled frames only; the original video is never uploaded."""
 
@@ -121,7 +146,7 @@ class GeminiReferenceAnalyzer:
         parts.append(types.Part.from_text(text=self._prompt(result)))
         config = types.GenerateContentConfig(
             response_mime_type="application/json",
-            response_schema=ReferenceStyleReport,
+            response_schema=_gemini_report_schema(),
             temperature=0.1,
         )
         try:

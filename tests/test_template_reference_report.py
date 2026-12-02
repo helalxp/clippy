@@ -270,3 +270,29 @@ def test_report_schema_converts_with_application_google_genai_version():
 def test_audio_treatment_is_not_part_of_visual_report_contract():
     with pytest.raises(ValidationError, match="audio_treatment"):
         ReferenceStyleReport.model_validate({"audio_treatment": ["Bass boost detected"]})
+
+
+def test_gemini_wire_schema_omits_unsupported_additional_properties():
+    from google.genai import models, types
+    from template_system.providers.reference_video import _gemini_report_schema
+
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json", response_schema=_gemini_report_schema()
+    )
+    wire = models._GenerateContentConfig_to_mldev(None, config)
+
+    def assert_supported(value):
+        if hasattr(value, "model_dump"):
+            value = value.model_dump(by_alias=True, exclude_none=True)
+        if isinstance(value, dict):
+            assert "additionalProperties" not in value
+            assert "additional_properties" not in value
+            for child in value.values():
+                assert_supported(child)
+        elif isinstance(value, list):
+            for child in value:
+                assert_supported(child)
+
+    assert_supported(wire["responseSchema"])
+    with pytest.raises(ValidationError):
+        ReferenceStyleReport.model_validate({"unexpected": True})
