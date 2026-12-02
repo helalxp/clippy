@@ -71,11 +71,15 @@ This ledger governs sequencing and evidence. It is not blanket permission to del
 
 ## Branch and review policy
 
-- Work from the latest GitHub mainline baseline.
-- Use short-lived cleanup branches and pull requests.
-- Never commit directly to main or merge a cleanup PR without the owner's approval.
+- Use one long-lived branch for the complete cleanup effort: `cleanup/phase-1-contracts-provenance`.
+- Keep one consolidated cleanup pull request for the full effort; do not create a branch or PR for each phase.
+- Commit completed phases and meaningful milestones separately on that branch so the history remains reviewable.
+- Never commit directly to `main` or merge the consolidated cleanup PR without the owner's approval.
 - Treat the GitHub repository as the source of truth for this work; local working-copy state is out of scope.
-- Inspect existing cleanup PRs before reusing changes. PR #27 is a stale draft whose head branch is 282 commits behind current main; do not merge or cherry-pick it blindly. Re-audit any useful ideas against current source before reimplementation.
+- Inspect older branches and PRs for unique commits before retiring them. Preserve useful work until it has been reviewed and either ported or explicitly abandoned.
+- The provisional `cleanup/phase-1-cloud-saas-extraction` branch is confirmed identical to `main` and contains no unique commits. It is safe to retire when branch housekeeping is performed.
+- The older `chore/master-cleanup-phase-0` line contains 27 commits not in current `main`, including runtime/supervisor/backend changes. Do not delete or close its associated work until the unique commits are classified and the useful Phase 2 material is ported or explicitly ruled out.
+- PR #27 is stale relative to current `main`. Do not merge or cherry-pick it blindly; audit its unique commits against the current source before deciding its disposition.
 
 ## Current Phase 1 findings
 
@@ -94,17 +98,18 @@ This ledger governs sequencing and evidence. It is not blanket permission to del
 - THIRD_PARTY_LICENSE_AND_PROVENANCE.md
 - HOSTED_SERVICE_RETIREMENT_PREFLIGHT.md
 
-Phase 1 is not complete while the critical licensing and provenance decisions below remain unresolved. Do not start destructive Phase 3 removal until Phase 2 proves the local boundary.
+Phase 1 can close with documented, owner-accepted open risks, provided no unresolved issue is misrepresented as cleared. Do not start destructive Phase 3 removal until Phase 2 proves the local boundary.
 
-## Owner decisions still required
+## Owner decisions and licensing status
 
-1. **Ultralytics:** choose between obtaining the appropriate commercial licence, replacing the YOLO detector/model with a commercially compatible alternative, or making an explicit project-wide AGPL decision after legal review.
-2. **Remotion:** confirm whether the entity distributing Clippy qualifies for the free licence (individual, non-profit, or for-profit organisation with up to three employees) or needs a company licence. Obtain written clarification if the embedded product use is ambiguous.
-3. **Hosted OpenShorts service:** repository retirement is approved, but the actual state of external hosts, customer records, subscriptions, OAuth grants, databases, backups and object storage must be verified separately before any infrastructure shutdown.
+1. **Ultralytics / YOLO: DEFERRED.** Keep the AGPL-3.0 finding, pinned version and commercial-distribution risk in the docs as an open question. Do not replace YOLO, purchase an Enterprise licence or change the dependency in this cleanup phase. Revisit before commercial distribution or any material change to how the detector/model is integrated or shipped.
+2. **Remotion: PROVISIONALLY RETAIN FOR LOCAL RENDERING.** The owner reports an organization size of up to three people and intends local/customer-local rendering. The pinned package is Remotion 4.0.447. Confirm that the relevant legal entity fits the exact v4 free-license definition and obtain written clarification from Remotion that bundling the renderer in Clippy and customer-local renders are covered. Do not assume current v5 pricing or terms automatically apply retroactively to v4.0.447.
+3. **Organization size:** up-to-three people is the current owner-provided assumption for this review; re-evaluate if the team or legal structure changes.
+4. **Hosted OpenShorts service:** repository retirement is approved, but the actual state of external hosts, customer records, subscriptions, OAuth grants, databases, backups and object storage must be verified separately before any infrastructure shutdown.
 
 ## Current working state
 
 - Source baseline inspected from GitHub main at 86e674e969d24f78be8a0e72ab40ecca703e471d.
-- Working branch created: cleanup/phase-1-contracts-provenance.
-- This phase changes documentation only. No application source, tests, runtime, installer or workflow files are changed.
+- Long-lived cleanup branch: cleanup/phase-1-contracts-provenance. All phases will be committed to this branch and reviewed through one consolidated PR.
+- Phase 1 remains documentation-only. No application source, tests, runtime, installer or workflow files are changed.
 - No CI or Windows validation is required for this documentation-only phase.
