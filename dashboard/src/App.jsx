@@ -10,7 +10,7 @@ import ProcessingAnimation from './components/ProcessingAnimation';
 import ThumbnailStudio from './components/ThumbnailStudio';
 import SaaShortsTab from './components/SaaShortsTab';
 import UGCGallery from './components/UGCGallery';
-import ScheduleWeekModal from './components/ScheduleWeekModal';
+import DeferredFeature from './components/DeferredFeature';
 import ClipEditor from './components/ClipEditor';
 import ReframeEditor from './components/ReframeEditor';
 import UsageMeter from './components/UsageMeter';
@@ -317,13 +317,6 @@ function App() {
 
   const [uploadUserId, setUploadUserId] = useState(() => localStorage.getItem('uploadUserId') || '');
   const [userProfiles, setUserProfiles] = useState([]); // List of {username, connected: []}
-  // Post-generation social nudge: shown at the results peak until the user
-  // either connects a network or dismisses it. Only 2.7% of cloud users who
-  // reach the social flow ever connect an account — this is the moment (clips
-  // just appeared) with the best odds of moving that number.
-  const [socialNudgeDismissed, setSocialNudgeDismissed] = useState(() => {
-    try { return localStorage.getItem('os_social_nudge_dismissed') === '1'; } catch (_) { return false; }
-  });
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [jobId, setJobId] = useState(null);
   const [status, setStatus] = useState('idle'); // idle, processing, complete, error
@@ -384,7 +377,6 @@ function App() {
   const [noSource, setNoSource] = useState(false);
 
   const [sessionRecovered, setSessionRecovered] = useState(false);
-  const [showScheduleWeek, setShowScheduleWeek] = useState(false);
   // Clip editor overlay: index of the clip being edited, or null.
   const [editingClip, setEditingClip] = useState(null);
   const [reframingClip, setReframingClip] = useState(null);
@@ -806,12 +798,6 @@ function App() {
     }
   }, [falKey]);
 
-  useEffect(() => {
-    if ((uploadPostKey || isManaged) && userProfiles.length === 0) {
-      fetchUserProfiles({ silent: true });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [uploadPostKey, isManaged]);
 
   // For managed users, fetch the durable R2 URLs of the current job's clips. The
   // preview player prefers them (free egress, edge-served, and not competing with
@@ -1035,8 +1021,6 @@ function App() {
   // Social nudge visibility: managed users with clips on screen and no network
   // connected yet. userProfiles being empty (not yet fetched / none created)
   // also counts as "not connected" — that is the 97% case.
-  const connectedSocials = ((userProfiles.find((p) => p.username === uploadUserId) || userProfiles[0])?.connected) || [];
-  const showSocialNudge = isManaged && !socialNudgeDismissed && connectedSocials.length === 0 && !tutorialLock;
 
   // Managed users connect their socials via Upload-Post's branded hosted page.
   const handleConnectSocials = async () => {
@@ -1938,21 +1922,7 @@ function App() {
             </div>
           )}
 
-          {/* View: Publishing launcher. Posting and scheduling stay attached to
-              real ResultCard clips until a centralized queue is implemented. */}
-          {activeTab === 'publishing' && (
-            <div className="h-full overflow-y-auto custom-scrollbar p-4 sm:p-6 md:p-10 animate-fade">
-              <div className="max-w-5xl mx-auto">
-                <p className="eyebrow text-brass mb-2">WORKSPACE · DISTRIBUTION</p>
-                <h1 className="font-display text-3xl text-ink">Publishing Studio</h1>
-                <p className="text-muted mt-2 max-w-2xl">Connected channels, publishing and scheduling are kept in the real clip workflow today. This studio is the organizing surface for the future centralized queue.</p>
-                <div className="grid md:grid-cols-2 gap-5 mt-8">
-                  <div className="card p-5"><Share2 size={20} className="text-brass mb-3" /><h2 className="text-base font-medium text-ink">Connected destinations</h2><p className="text-sm text-muted mt-2">{userProfiles.length ? `${userProfiles.length} social profile${userProfiles.length === 1 ? '' : 's'} available in this browser session.` : 'Connect Upload-Post in Settings to enable YouTube Shorts, Instagram Reels and TikTok publishing.'}</p><button onClick={() => goToTab('settings')} className="btn-ghost mt-5 px-4 py-2 text-sm">Manage integrations</button></div>
-                  <div className="card p-5"><Calendar size={20} className="text-brass mb-3" /><h2 className="text-base font-medium text-ink">Clip publishing</h2><p className="text-sm text-muted mt-2">Open a completed project to post or schedule individual clips with the already-wired social API.</p><button onClick={() => goToTab('dashboard')} className="btn-primary mt-5 px-4 py-2 text-sm">Open current clips</button></div>
-                </div>
-              </div>
-            </div>
-          )}
+          {activeTab === 'publishing' && <DeferredFeature title="Publishing Studio" />}
 
           {/* View: History */}
           {activeTab === 'history' && (
@@ -2139,9 +2109,7 @@ function App() {
 
               {/* Right Panel: Results Grid */}
               <div className={`${status === 'complete' ? 'w-full md:w-[70%] lg:w-[75%]' : 'w-full md:w-[45%] lg:w-[40%]'} md:h-full flex flex-col shrink-0 md:shrink card p-3.5 sm:p-6 transition-all duration-700 ease-in-out`}>
-                {/* Title + counters on one row, the two actions on their own row
-                    below. Wrapping them all together dropped a lone half-width
-                    "schedule week" pill under the title on a phone. */}
+                {/* Results and download controls. */}
                 <div className="mb-4 sm:mb-6 shrink-0 space-y-3">
                   <h2 className="font-display lowercase text-lg sm:text-xl text-ink flex flex-wrap items-center gap-2">
                     <span className="mr-auto">Generated Shorts</span>
@@ -2180,15 +2148,6 @@ function App() {
                           title={downloadAllPath}
                         >
                           <FolderOpen size={13} /> show downloaded ZIP
-                        </button>
-                      )}
-                      {results.clips.length > 1 && (
-                        <button
-                          onClick={() => setShowScheduleWeek(true)}
-                          className="btn-primary px-4 py-2 text-xs"
-                        >
-                          <Calendar size={14} />
-                          schedule week
                         </button>
                       )}
                     </div>
@@ -2230,47 +2189,6 @@ function App() {
                         <span className="text-brass font-medium">Remove the watermark →</span>
                       </button>
                     )}
-                    {/* Distribution nudge at the same peak: clips on screen,
-                        publishing them is one connect away. Hidden once any
-                        network is linked or the user dismisses it. */}
-                    {showSocialNudge && (
-                      <div className="w-full flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 px-3 py-2.5 rounded-input bg-paper3 border border-rule text-sm">
-                        <div className="flex items-start gap-3 flex-1 min-w-0">
-                          <div className="min-w-0 leading-relaxed">
-                            <span className="text-ink">Publish these clips straight from here.</span>{' '}
-                            <span className="text-muted">Connect your YouTube, TikTok or Instagram once — after that every clip is one click from posted.</span>
-                          </div>
-                          {/* On a phone the dismiss X rides the copy, so the CTA
-                              below can run the full width of the card. */}
-                          <button
-                            onClick={() => {
-                              setSocialNudgeDismissed(true);
-                              try { localStorage.setItem('os_social_nudge_dismissed', '1'); } catch (_) { /* ignore */ }
-                            }}
-                            aria-label="dismiss"
-                            className="sm:hidden shrink-0 -m-1 p-1 text-muted hover:text-ink"
-                          >
-                            <X size={16} />
-                          </button>
-                        </div>
-                        <button
-                          onClick={handleConnectSocials}
-                          className="btn-quiet shrink-0 text-xs py-1.5 px-3 lowercase w-full sm:w-auto"
-                        >
-                          connect socials →
-                        </button>
-                        <button
-                          onClick={() => {
-                            setSocialNudgeDismissed(true);
-                            try { localStorage.setItem('os_social_nudge_dismissed', '1'); } catch (_) { /* ignore */ }
-                          }}
-                          aria-label="dismiss"
-                          className="hidden sm:block shrink-0 p-1 text-muted hover:text-ink"
-                        >
-                          <X size={14} />
-                        </button>
-                      </div>
-                    )}
                     {/* Self-host only: cloud archives clips to the video library,
                         here they really are gone once the retention sweep runs. */}
                     {!billingEnabled && jobRetentionSeconds > 0 && (
@@ -2297,13 +2215,9 @@ function App() {
                           initialState={projectState?.clips?.find((c) => c.index === i) || null}
                           onStateChange={handleClipStateChange}
                           durable={durableClips[i]}
-                          uploadPostKey={uploadPostKey}
-                          uploadUserId={uploadUserId}
                           geminiApiKey={apiKey}
                           elevenLabsKey={elevenLabsKey}
                           isManaged={isManaged}
-                          connectedPlatforms={(userProfiles.find((p) => p.username === uploadUserId) || userProfiles[0])?.connected ?? null}
-                          onConnectSocials={isManaged ? handleConnectSocials : null}
                           onPlay={(time) => handleClipPlay(time)}
                           onPause={handleClipPause}
                           onBulkSubtitle={handleBulkSubtitles}
@@ -2399,16 +2313,6 @@ function App() {
 
         </div>
       </Modal>
-
-      <ScheduleWeekModal
-        isOpen={showScheduleWeek}
-        onClose={() => setShowScheduleWeek(false)}
-        clips={results?.clips || []}
-        jobId={jobId}
-        uploadPostKey={uploadPostKey}
-        uploadUserId={uploadUserId}
-        isManaged={isManaged}
-      />
 
       {/* Pre-flight quality gate */}
       {qualityGate && (
