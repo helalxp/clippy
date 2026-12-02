@@ -46,3 +46,7 @@ Validation: dashboard 23 passed, targeted ESLint and production build passed; ba
 ## Desktop webhook boundary
 
 Managed desktop now rejects completion-webhook URLs at submission and does not deliver webhooks from older resumed jobs. Standalone webhook behavior and safety validation are retained for the deferred integration. Focused webhook, MCP, retry and local-boundary tests: 52 passed. Backend suite: 1,480 passed, 32 skipped, one warning; the MCP stdio file was excluded. This narrows one outbound path; it does not complete the hosted-code removal or exhaustive network audit.
+
+## Desktop authentication cleanup
+
+The dashboard provider now reads only local runtime configuration, fixes billing and managed account flags off, and no longer processes hosted login redirects or calls hosted authentication endpoints. The API client no longer reads or transmits the legacy hosted bearer token; stored values are not deleted. The separate per-launch `X-Clippy-Token` mechanism in `DesktopRuntimeGate` and media token handling remain. The old billing UI components and conditional backend/cloud code still exist and require further removal; this change does not complete hosted cleanup. Dashboard tests (23), targeted ESLint, and production build passed. No installer was rebuilt or live session tested.

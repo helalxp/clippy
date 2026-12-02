@@ -12,6 +12,8 @@ test('desktop entry does not initialize attribution or consent telemetry', () =>
 test('authentication does not identify, track, or report attribution', () => {
   const auth = read('../src/contexts/AuthContext.jsx')
   assert.doesNotMatch(auth, /lib\/(analytics|attribution)|reportAttribution|resetAnalytics/)
-  assert.match(auth, /await refreshMe\(\)/)
-  assert.match(auth, /clearToken\(\)/)
+  assert.doesNotMatch(auth, /\/api\/auth|\/api\/me|getToken|setToken|clearToken/)
+  assert.match(auth, /billingEnabled: false/)
+  const api = read('../src/lib/api.js')
+  assert.doesNotMatch(api, /getToken|Authorization.*Bearer/)
 })
