@@ -154,6 +154,7 @@ The source-level audit is sufficiently complete to begin Phase 2 on this fresh b
 - Preserved the S3 helpers still called by the deferred SaaS Shorts/UGC routes. They are not considered dead until those routes and frontend callers are isolated in the deferred-feature phase.
 - Made desktop billing mode explicitly local in both the Tauri supervisor environment and Python startup, before imported modules can load a stale `.env` value.
 - Made the shared S3 client factory return no client in managed desktop mode, even if ambient AWS credentials are present. This protects remaining deferred UGC paths from reaching S3 in the desktop runtime.
+- Removed the S3 module's duplicate `.env` loading side effect; the application owns environment loading, and the desktop billing override is established before application imports.
 - Added focused AST and behavior-contract tests for removal of the implicit archive, the now-dead helper chain, desktop billing precedence and the desktop S3 guard.
 
 **Not yet validated:** These changes were committed through the GitHub connector. The focused Python test file has not been executed in a local runtime in this session. Run it in CI or the normal development environment before treating Phase 2 as complete.
