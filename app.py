@@ -3,7 +3,9 @@ import os
 # Set this before importing modules that may load .env themselves. python-dotenv
 # does not overwrite an existing environment value, so stale BILLING_ENABLED=1
 # in a developer .env cannot turn the managed desktop runtime into hosted mode.
-_DESKTOP_MODE = os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in ("1", "true", "yes")
+_DESKTOP_MODE = (
+    os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in ("1", "true", "yes")
+)
 if _DESKTOP_MODE:
     os.environ["BILLING_ENABLED"] = "0"
 import logging
@@ -210,7 +212,9 @@ for _stream in (sys.stdout, sys.stderr):
 def _billing_enabled_from_env(environ=None):
     """Desktop mode is always local, regardless of inherited or dotenv flags."""
     env = os.environ if environ is None else environ
-    desktop_mode = env.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in ("1", "true", "yes")
+    desktop_mode = (
+        env.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in ("1", "true", "yes")
+    )
     if desktop_mode:
         return False
     return env.get("BILLING_ENABLED", "").lower() in ("1", "true", "yes")
