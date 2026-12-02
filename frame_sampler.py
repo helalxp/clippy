@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 import gpu_decode
+from ffmpeg_threads import popen_ffmpeg
 
 # Past this many frames ahead, one seek is cheaper than decoding forward to
 # the target (an NVENC cut's GOP is ~250 frames).
@@ -79,7 +80,7 @@ def read_at_path(video_path, cap, indices, max_forward=MAX_FORWARD):
     frame_bytes = width * height * 3
     expr = gpu_decode.any_of(f"eq(n,{i})" for i in unique)
     errors = tempfile.TemporaryFile()
-    proc = subprocess.Popen(
+    proc = popen_ffmpeg(
         ["ffmpeg", "-loglevel", "error", *gpu_decode.HW_ARGS, "-i", video_path,
          "-vf", f"select='{expr}',{gpu_decode.DOWNLOAD}", "-fps_mode", "passthrough",
          "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],

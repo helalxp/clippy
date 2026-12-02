@@ -35,7 +35,7 @@ while [ "$i" -lt "$count" ]; do
     shift
     i=$((i + 1))
     case $a in
-        -threads) seen_threads=1 ;;
+        -threads|-threads:v) seen_threads=1 ;;
         -i)
             [ "$seen_threads" = 1 ] || set -- "$@" -threads "$n"
             seen_threads=0

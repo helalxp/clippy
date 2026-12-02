@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ffmpeg_threads import run_ffmpeg
+
 
 DEFAULT_ROOT = "reference_templates"
 VIDEO_SUFFIXES = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
@@ -29,7 +31,7 @@ def root() -> Path:
 
 
 def _run(args: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+    return run_ffmpeg(args, capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def _number(value: Any, default: float = 0) -> float:

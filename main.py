@@ -36,6 +36,7 @@ from clip_selection import (build_transcript_windows, clip_count_targets,
                             snap_clip_to_words, trim_to_best)
 from ffmpeg_utils import (video_encode_args, audio_encode_args, cut_clip, QUALITY,
                           QUALITY_FAST, METADATA_SCRUB)
+from ffmpeg_threads import encoder_thread_args, popen_ffmpeg, run_ffmpeg
 from dotenv import load_dotenv
 import json
 
@@ -792,13 +793,14 @@ def cap_source_duration(input_video, max_minutes, safety=False):
     tmp = f"{root}.capped{ext or '.mp4'}"
     attempts = [
         ["-c", "copy"],
-        ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "160k"],
+        ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+         *encoder_thread_args(), "-c:a", "aac", "-b:a", "160k"],
     ]
     for codec_args in attempts:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", input_video,
                "-t", f"{secs:.3f}", *codec_args, "-movflags", "+faststart", tmp]
         try:
-            subprocess.run(cmd, check=True, capture_output=True, timeout=3600)
+            run_ffmpeg(cmd, check=True, capture_output=True, timeout=3600)
             os.replace(tmp, input_video)
             shown = f"{int(math.ceil(duration / 60))}" if duration else "?"
             if safety:
@@ -1190,7 +1192,7 @@ def finalize_clip_passthrough(input_video, final_output_video):
         '-c', 'copy', *METADATA_SCRUB, '-movflags', '+faststart',
         final_output_video,
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800)
+    run_ffmpeg(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800)
     print(f"✅ Clip saved to {final_output_video}")
     return True
 
@@ -1404,7 +1406,7 @@ def trim_subtitle_band(input_video, band):
     root, ext = os.path.splitext(input_video)
     out = f"{root}_nosubs{ext or '.mp4'}"
     try:
-        subprocess.run(
+        run_ffmpeg(
             ["ffmpeg", "-y", "-loglevel", "error", "-i", input_video,
              "-vf", burned_subtitles.crop_filter(band),
              *video_encode_args(QUALITY_FAST), "-c:a", "copy", out],
@@ -1647,7 +1649,7 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
     
     # Raw BGR frames stream down a pipe into ffmpeg, which encodes the silent
     # video track; the audio is muxed back in afterwards.
-    encoder = subprocess.Popen(
+    encoder = popen_ffmpeg(
         ['ffmpeg', '-y',
          '-f', 'rawvideo', '-pix_fmt', 'bgr24',
          '-video_size', f'{OUTPUT_WIDTH}x{OUTPUT_HEIGHT}',
@@ -1756,7 +1758,7 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
 
     print("\n   🔊 Step 5: Extracting audio...")
     try:
-        subprocess.run(
+        run_ffmpeg(
             ['ffmpeg', '-y', '-i', input_video, '-vn', '-c:a', 'copy', audio_track_path],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     except subprocess.CalledProcessError:
@@ -1768,7 +1770,7 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
         mux += ['-i', audio_track_path]
     mux += ['-c', 'copy', *METADATA_SCRUB, '-movflags', '+faststart', final_output_video]
     try:
-        subprocess.run(mux, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        run_ffmpeg(mux, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         print(f"   ✅ Clip saved to {final_output_video}")
     except subprocess.CalledProcessError as e:
         print("\n   ❌ Final merge failed.")
@@ -1879,8 +1881,9 @@ def apply_custom_watermark(video_path, watermark_path):
         cmd = [ffmpeg, "-y", "-i", video_path, "-i", watermark_path,
                "-filter_complex", f"[1:v]format=rgba,scale='min({int(width*0.18)},iw)':-1[wm];[0:v][wm]overlay=W-w-24:H-h-24:format=auto[v]",
                "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
-               "-crf", "18", "-c:a", "copy", "-movflags", "+faststart", out_path]
-        subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=True)
+               "-crf", "18", *encoder_thread_args(), "-c:a", "copy",
+               "-movflags", "+faststart", out_path]
+        run_ffmpeg(cmd, capture_output=True, text=True, timeout=600, check=True)
         print(f"   🖼️ Custom watermark applied: {os.path.basename(out_path)}")
         return out_path
     except Exception as exc:

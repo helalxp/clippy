@@ -14,6 +14,8 @@ import subprocess
 import threading
 import time
 
+from ffmpeg_threads import encoder_thread_args, run_ffmpeg
+
 # Quality tiers pinning the historical libx264 settings.
 QUALITY = "quality"            # was: -preset medium -crf 18
 QUALITY_FAST = "quality_fast"  # was: -preset fast -crf 18
@@ -121,7 +123,7 @@ def mark_ai_generated(path, detail=""):
            "-metadata", f"comment={note}",
            "-movflags", "+faststart", tmp]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        r = run_ffmpeg(cmd, capture_output=True, text=True, timeout=300)
         if r.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) == 0:
             print(f"[ai-tag] skipped for {os.path.basename(path)}: {r.stderr[-300:]}")
             if os.path.exists(tmp):
@@ -163,7 +165,7 @@ def _probe_nvenc():
         "-c:v", "h264_nvenc", "-f", "null", "-",
     ]
     try:
-        result = subprocess.run(
+        result = run_ffmpeg(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
         )
         return result.returncode == 0
@@ -210,7 +212,10 @@ def video_encode_args(tier=QUALITY):
 
     if use_nvenc and tier == INTERMEDIATE:
         return _intermediate_nvenc_args()
-    return list((_NVENC_ARGS if use_nvenc else _X264_ARGS)[tier])
+    args = list((_NVENC_ARGS if use_nvenc else _X264_ARGS)[tier])
+    if not use_nvenc:
+        args.extend(encoder_thread_args())
+    return args
 
 
 def _intermediate_nvenc_args():
@@ -377,8 +382,8 @@ def cut_clip(input_video, clip_temp_path, start, end, clip_number):
                        *gpu_args, *audio_encode_args(), clip_temp_path]
 
     def _run_one(cmd):
-        result = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True, errors="replace")
+        result = run_ffmpeg(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, text=True, errors="replace")
         # ffmpeg has been seen exiting 0 having written nothing, so the file
         # itself is the verdict, not just the return code.
         size = os.path.getsize(clip_temp_path) if os.path.exists(clip_temp_path) else 0

@@ -18,6 +18,8 @@ Everything in this module is pure enough to unit-test except decode_activity(),
 which needs ffmpeg.
 """
 import os
+
+from ffmpeg_threads import popen_ffmpeg, run_ffmpeg
 import subprocess
 
 import numpy as np
@@ -78,7 +80,7 @@ def audio_envelope(video_path, start_s, duration_s, window_s=WINDOW_SECONDS):
     movement alone, not refuse to decide.
     """
     try:
-        raw = subprocess.run(
+        raw = run_ffmpeg(
             ["ffmpeg", "-v", "error", "-ss", f"{start_s:.4f}",
              "-t", f"{duration_s:.4f}", "-i", video_path,
              "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"],
@@ -255,7 +257,7 @@ def decode_activity(video_path, start_s, duration_s, boxes, fps,
 
     regions = [mouth_region(b, small_w, small_h, scale) for b in boxes]
 
-    proc = subprocess.Popen(
+    proc = popen_ffmpeg(
         ["ffmpeg", "-v", "error", "-ss", f"{start_s:.4f}",
          "-t", f"{duration_s:.4f}", "-i", video_path,
          "-vf", f"scale={small_w}:{small_h}", "-f", "rawvideo",

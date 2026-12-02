@@ -30,6 +30,7 @@ import layout_ranges
 import split_layout
 from ffmpeg_utils import (video_encode_args, blurred_backdrop, escape_filter_value,
                           QUALITY_FAST, METADATA_SCRUB)
+from ffmpeg_threads import popen_ffmpeg, run_ffmpeg
 
 ANALYSIS_MAX_WIDTH = 640
 
@@ -417,7 +418,7 @@ def _sparse_trajectory(input_video, n_frames, on_gpu, small_w, small_h,
           else f"select='{expr}',{chain}")
     frame_bytes = small_w * small_h * 3
     shape = (small_h, small_w, 3)
-    proc = subprocess.Popen(
+    proc = popen_ffmpeg(
         ["ffmpeg", "-loglevel", "error", *gpu_decode.input_args(on_gpu),
          "-i", input_video, "-vf", vf, "-fps_mode", "passthrough",
          "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
@@ -489,7 +490,7 @@ def _analyze_trajectory(input_video, scenes_boundaries, scene_strategies,
     # A card decode that does not end cleanly is thrown away and redone.
     for on_gpu in ([True, False] if on_card and not n_frames else [False]):
         frame_bytes = small_w * small_h * 3
-        proc = subprocess.Popen(
+        proc = popen_ffmpeg(
             ["ffmpeg", "-loglevel", "error", *gpu_decode.input_args(on_gpu),
              "-i", input_video,
              "-vf", gpu_decode.vf(f"scale={small_w}:{small_h}", on_gpu),
@@ -516,8 +517,8 @@ def _analyze_trajectory(input_video, scenes_boundaries, scene_strategies,
 # --- render -----------------------------------------------------------------
 
 def _run(cmd):
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.PIPE, timeout=1800)
+    run_ffmpeg(cmd, check=True, stdout=subprocess.DEVNULL,
+               stderr=subprocess.PIPE, timeout=1800)
 
 
 def _run_segment(input_video, ss, dur, extra_inputs, graph, out_label, seg_path):

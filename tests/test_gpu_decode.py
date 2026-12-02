@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -82,6 +83,50 @@ def test_run_stays_on_the_cpu_when_the_card_is_not_usable(monkeypatch):
                    lambda c: calls.append(c) or subprocess.CompletedProcess(c, 0),
                    path="x.mp4")
     assert calls == ["cpu"]
+
+
+@pytest.mark.parametrize("command", [b"cpu", Path("cpu")])
+def test_run_preserves_bytes_and_pathlike_command_identifiers(monkeypatch, command):
+    monkeypatch.setattr(gpu_decode, "usable", lambda path, render=True: False)
+    calls = []
+
+    gpu_decode.run(
+        lambda _on_gpu: command,
+        lambda value: calls.append(value) or subprocess.CompletedProcess(value, 0),
+        path="x.mp4",
+    )
+
+    assert calls == [command]
+
+
+def test_run_normalizes_ffmpeg_argv_for_gpu_and_cpu_retry(monkeypatch):
+    monkeypatch.setattr(gpu_decode, "usable", lambda path, render=True: True)
+    monkeypatch.setenv("FFMPEG_THREADS", "2")
+    calls = []
+
+    def build(on_gpu):
+        command = ["ffmpeg"]
+        if on_gpu:
+            command.extend(["-hwaccel", "cuda"])
+        command.extend(["-i", "source.mp4", "-f", "null", "-"])
+        return command
+
+    def runner(command):
+        calls.append(command)
+        return subprocess.CompletedProcess(
+            command, 1 if "-hwaccel" in command else 0
+        )
+
+    result = gpu_decode.run(build, runner, path="x.mp4")
+
+    assert result.returncode == 0
+    assert len(calls) == 2
+    assert "-hwaccel" in calls[0]
+    assert "-hwaccel" not in calls[1]
+    for command in calls:
+        assert command[command.index("-threads:v") + 1] == "2"
+        assert command[command.index("-filter_threads") + 1] == "2"
+        assert command[command.index("-filter_complex_threads") + 1] == "2"
 
 
 def test_only_plain_8bit_420_h264_hevc_goes_to_the_card():
