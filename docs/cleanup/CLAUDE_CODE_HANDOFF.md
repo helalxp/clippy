@@ -5,7 +5,7 @@ Updated 2026-12-02. Read this alongside `CLIPPY_CLEANUP_MASTER.md`; this file is
 ## Working state and instructions
 
 - Work in the local repository `D:\openshorts` on `cleanup/fresh-start-mainline`. The owner explicitly changed the earlier GitHub-first instruction to local work. Do not push or modify the online repository without a new instruction.
-- The branch HEAD was `2527784` when this was written, with substantial **uncommitted tracked changes and untracked source/tests**. Run `git status --short` and inspect the diff before editing. Preserve all of these changes; they are part of the cleanup. Do not reset, clean, reclone, or overwrite them.
+- Cleanup source, tests and documentation were committed locally as `e39b431`. Run `git status --short` before editing; preserve any subsequent changes and untracked user data. Do not reset, clean, reclone, or overwrite them.
 - `library/` is untracked and contains generated project data. Treat it as potentially valuable user data; do not delete it as repository clutter. Similarly preserve user settings, models, outputs, uploads, credentials, installer/updater identities, and existing data paths.
 - Omniclips is the provisional product name. Remove unintended visible OpenShorts branding, but preserve legally required upstream attribution and compatibility identifiers until an explicit, tested migration exists.
 - The product is a Windows-first local desktop prototype. Do not restore inherited hosted SaaS, website, silent uploads, product analytics, or cloud-only infrastructure. Preserve necessary external providers for explicitly requested local workflows.
@@ -39,3 +39,7 @@ Local jobs now create a `.library-archive-pending` marker before rendering. Temp
 - `git diff --check` passed, aside from Git line-ending warnings. Tests can create `library/` data; do not remove it blindly.
 
 Update this handoff and the master plan after future work with changed scope, exact validation, unresolved issues, and any artifact identity. Preserve earlier audit documents as historical evidence, not as a substitute for current status.
+
+## Build handoff (2026-12-02)
+
+The owner requested a local rebuild and will monitor and test the installer. Build started from commit `e39b431`; its result was not yet known when this note was written. Log: `D:\C Drive User Data\.codex\.chatgpt-projects\g-p-6adfbbd979248191a105d59cf9dbce23\omniclips-windows-build.log`. Result marker: same directory, `omniclips-windows-build-result.txt`. Expected installer directory on success: `D:\openshorts\desktop\src-tauri\target\release\bundle\nsis`. Verify the actual result and installer timestamp; do not treat the build or demo as passed until evidence exists.
