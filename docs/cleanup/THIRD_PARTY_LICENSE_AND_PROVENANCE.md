@@ -25,12 +25,9 @@ Verified:
 
 This is a critical commercial-distribution gate. A package-level dependency review is not enough; the actual code integration, model weights, distribution and deployment arrangement must be assessed.
 
-Owner decision required:
-1. Obtain the appropriate Ultralytics commercial licence; or
-2. Replace the detector and model with a commercially compatible alternative while preserving required person-detection behavior; or
-3. Make an explicit project-wide AGPL decision after legal review.
+**Owner direction: DEFER THIS DECISION.** The owner has asked to leave YOLO in place for now and revisit the licensing decision later. This is not approval to replace the detector, purchase an Enterprise licence, or accept AGPL obligations.
 
-Do not describe the current MIT root license as sufficient clearance for the YOLO component.
+Keep the AGPL-3.0 finding visible as an unresolved commercial-distribution risk. Do not remove or change `ultralytics==8.4.46` as part of Phase 1. Before commercial distribution, revisit the integration, model-weight provenance, distribution/deployment arrangement and legal scope. The root MIT license does not clear this component.
 
 ### Remotion
 
@@ -40,9 +37,11 @@ Verified:
 - Other for-profit organizations require a Company License.
 - The free licence permits commercial video/image creation and modification for the user's own use case, but disallows copying or modifying Remotion code for the purpose of selling, renting, licensing, relicensing or sublicensing a derivative of Remotion.
 
-Owner decision required:
-- Confirm the legal entity and employee-count category for the entity that owns and distributes Clippy.
-- If embedding Remotion into a commercial desktop product raises an interpretation question, obtain written confirmation from Remotion before release.
+**Owner direction: PROVISIONALLY RETAIN FOR LOCAL RENDERING.** The owner reports an organization size of up to three people and intends local/customer-local rendering.
+
+The pinned version is Remotion 4.0.447. The exact v4 license text describes free eligibility for individuals, non-profits and for-profit organizations with up to three employees. This is promising but is not, by itself, a complete distribution clearance for Clippy.
+
+Before release, confirm which legal person/entity owns and distributes Clippy, that it meets the exact v4 eligibility definition, and obtain written confirmation from Remotion that bundling the renderer inside a commercial Windows desktop editor and customer-local renders are permitted under the v4.0.447 terms. Keep the renderer local; do not introduce hosted rendering as part of this decision. Do not apply current v5 pricing or terms retroactively without checking the v4 agreement. If the product upgrades Remotion, repeat the review against the new pinned version.
 
 ### FFmpeg
 
@@ -99,8 +98,8 @@ The large CPU/CUDA runtime assets were not downloaded or unpacked during this so
 - [x] Current direct dependency versions and runtime contract recorded.
 - [x] Ultralytics AGPL issue identified from the exact pinned source tag.
 - [x] Remotion v4.0.447 eligibility terms identified from the exact pinned source tag.
-- [ ] Owner selects the Ultralytics licensing/replacement route.
-- [ ] Owner confirms Remotion eligibility or obtains a Company License/written clarification.
+- [x] Owner defers the Ultralytics licensing/replacement decision. The AGPL risk remains open and must be revisited before commercial distribution; no dependency change is authorized.
+- [ ] Confirm Remotion v4.0.447 free-license eligibility for the actual distributing legal entity and obtain written clarification covering bundled desktop redistribution and customer-local rendering.
 - [ ] Artifact-level SBOM, native component and notice evidence completed before commercial release.
 
-**Status:** Phase 1 remains partially complete. No claim of commercial licence clearance is made.
+**Status:** Phase 1 remains partially complete. YOLO is intentionally deferred, not cleared. Remotion is provisionally retained for local rendering pending written confirmation and entity eligibility verification. No claim of complete commercial licence clearance is made.
