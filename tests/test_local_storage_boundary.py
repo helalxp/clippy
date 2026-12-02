@@ -12,6 +12,13 @@ def _module_tree(path):
     return ast.parse((ROOT / path).read_text(encoding="utf-8"))
 
 
+def test_python_desktop_guard_precedes_dotenv_and_imports():
+    source = (ROOT / "app.py").read_text(encoding="utf-8")
+    guard = source.index('os.environ["BILLING_ENABLED"] = "0"')
+    assert guard < source.index("from dotenv import load_dotenv")
+    assert guard < source.index("import llm_backend")
+
+
 def test_tauri_supervisor_forces_local_billing_mode():
     source = (ROOT / "desktop/src-tauri/src/supervisor.rs").read_text(encoding="utf-8")
     assert '.env("CLIPPY_DESKTOP_MODE", "1")' in source
