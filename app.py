@@ -698,43 +698,6 @@ def _media_guard(path: str) -> bool:
     return not watermarked.job_is_marked(os.path.join(OUTPUT_DIR, job_id))
 
 
-def _unmark_local_job(job_id, clip_index, clean_filename):
-    """After an upgrade: point the working copy of a clip at its clean twin.
-
-    Called by cloud/videos.unmark_user_library for every clip it re-pointed
-    in R2, so a dashboard still open on the job polls clean URLs from the
-    in-memory result and a later restore/recovery reads them from the
-    metadata. The marked file and the marker go, so the /videos guard opens
-    the twins again."""
-    job_dir = os.path.join(OUTPUT_DIR, job_id)
-    url = f"/videos/{job_id}/{clean_filename}"
-    job = jobs.get(job_id)
-    mem_clips = ((job or {}).get('result') or {}).get('clips') or []
-    if clip_index < len(mem_clips):
-        mem_clips[clip_index]['video_url'] = url
-    ready = (job or {}).get('ready_files')
-    if isinstance(ready, dict) and clip_index in ready:
-        ready[clip_index] = clean_filename
-    for meta_path in glob.glob(os.path.join(job_dir, "*_metadata.json")):
-        try:
-            with open(meta_path, 'r') as f:
-                data = json.load(f)
-            shorts = data.get('shorts', [])
-            if clip_index < len(shorts):
-                shorts[clip_index]['video_url'] = url
-                with open(meta_path, 'w') as f:
-                    json.dump(data, f, indent=4)
-        except Exception as e:
-            print(f"⚠️ Could not unmark metadata of {job_id}: {e}")
-    watermarked.unmark_job(job_dir)
-    marked_path = os.path.join(job_dir, watermarked.marked_name(clean_filename))
-    if os.path.exists(marked_path):
-        try:
-            os.remove(marked_path)
-        except OSError:
-            pass
-
-
 def _reapply_captions(job_id, clip_index, video_path):
     """Re-burn the default captions onto a freshly derived file.
 
@@ -2383,90 +2346,6 @@ async def _settle_reservation(job_id, job=None):
             await cloud.metering.release_reservation(reservation_id)
     except Exception as e:
         print(f"⚠️  Reservation settle error for {job_id}: {e}")
-
-def _owned_by(record, uid: str) -> bool:
-    owner = record.get('user_id') if isinstance(record, dict) else None
-    return owner is not None and str(owner) == uid
-
-
-def _rm_under(base_dir: str, relative: str):
-    """Remove a file or directory, refusing anything that escapes ``base_dir``."""
-    target = _safe_under(base_dir, relative)
-    if not target or target == os.path.realpath(base_dir):
-        return
-    if os.path.isdir(target):
-        shutil.rmtree(target, ignore_errors=True)
-    else:
-        try:
-            os.remove(target)
-        except OSError:
-            pass
-
-
-def _purge_local_jobs_for_user(user_id) -> int:
-    """Delete this user's working files and in-memory records from local disk.
-
-    Called by cloud/account.py when an account is erased. The durable copies
-    live on R2 and are deleted there; these are the working files on the API's
-    own disk, which would otherwise sit around until the one-hour cleanup sweep
-    — and thumbnails not even then, because that sweep skips their directory.
-
-    Two stores, because each records ownership differently:
-      - clip jobs: the ``.owner`` file every managed job writes, so jobs
-        recovered from disk after a restart (no in-memory record) count too;
-      - thumbnail sessions (``output/thumbnails/<id>`` plus the source video in
-        ``uploads/``): likewise in-memory only.
-
-    Blocking: rmtree over gigabytes of video. Callers must run it in a thread.
-    """
-    uid = str(user_id)
-    removed = 0
-
-    job_ids = {jid for jid, job in list(jobs.items()) if _owned_by(job, uid)}
-    thumbs_dir_name = os.path.basename(THUMBNAILS_DIR)
-    try:
-        entries = os.listdir(OUTPUT_DIR)
-    except OSError:
-        entries = []
-    for job_id in entries:
-        # Never a job, and it backs a StaticFiles mount: deleting the directory
-        # itself 500s every /thumbnails request until the process restarts.
-        if job_id == thumbs_dir_name:
-            continue
-        try:
-            with open(os.path.join(OUTPUT_DIR, job_id, ".owner")) as f:
-                if f.read().strip() == uid:
-                    job_ids.add(job_id)
-        except OSError:
-            continue
-
-    for job_id in job_ids:
-        _rm_under(OUTPUT_DIR, job_id)
-        jobs.pop(job_id, None)
-        # Source uploads are named "<job_id>_<filename>" (see /api/process).
-        for path in glob.glob(os.path.join(UPLOAD_DIR, f"{glob.escape(job_id)}_*")):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-        removed += 1
-
-    for sid, sess in list(thumbnail_sessions.items()):
-        if not _owned_by(sess, uid):
-            continue
-        # Generated thumbnails are served publicly at /thumbnails/<id>/... and
-        # nothing else ever deletes them.
-        _rm_under(THUMBNAILS_DIR, sid)
-        video_path = sess.get('video_path')
-        if video_path:
-            _rm_under(UPLOAD_DIR, os.path.basename(video_path))
-        thumbnail_sessions.pop(sid, None)
-        removed += 1
-
-    if removed:
-        print(f"🗑️  Purged {removed} local work item(s) for erased user {uid}.")
-    return removed
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):

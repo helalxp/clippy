@@ -58,3 +58,7 @@ Hosted billing can no longer be enabled by `BILLING_ENABLED` in desktop or stand
 ## Hosted quota implementation removal
 
 Removed the retired cloud quota offer, metering, rate limiter and upsell-email implementations, and their cloud-only unit tests. Existing request/edit call contracts currently return the local queue and no reservation; they remain transitional helpers until their callers and other billing branches are removed. Local source-cut and recovery tests were retained. Backend suite: 1,466 passed, 32 skipped, one warning; MCP stdio excluded. Test count decreased because hosted quota-only tests were removed. Cloud source and other hosted branches still remain; installer validation is outstanding.
+
+## Orphaned hosted callbacks
+
+Removed the hosted account-erasure disk callback and the hosted upgrade/unwatermark callback, along with their callback-only tests. These callbacks had no remaining production callers after hosted startup was removed. Local media guards, Library and watermark behavior remain tested. Focused tests: 78 passed, 4 skipped. Backend suite: 1,457 passed, 32 skipped, one warning; MCP stdio excluded. Hosted cloud source and other billing branches remain; this is not a complete removal, and no installer was rebuilt.
