@@ -2638,6 +2638,8 @@ async def _notify_job_webhook(job_id):
     """Fire the caller's webhook for a terminal job. Runs inside run_job_wrapper's
     finally AFTER the R2 archive, so durable links exist; the actual delivery
     (with its retry sleeps) is detached so the worker slot frees immediately."""
+    if _DESKTOP_MODE:
+        return
     job = jobs.get(job_id) or {}
     url = job.get('webhook_url')
     if not url or job.get('webhook_sent'):
@@ -4003,6 +4005,8 @@ async def process_endpoint(
 
     # Completion callback: reject unsafe targets NOW (clear 400) — delivery
     # re-validates anyway, but failing at submit is the debuggable behavior.
+    if webhook_url and _DESKTOP_MODE:
+        raise HTTPException(status_code=400, detail="Webhooks are unavailable in desktop mode.")
     if webhook_url:
         from security_utils import assert_public_url, UnsafeURLError
         try:
