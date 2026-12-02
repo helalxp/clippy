@@ -19,7 +19,10 @@ import time as time_module
 CACHE_TTL_SECONDS = 300  # 5 minutes
 
 def get_s3_client():
-    """Returns an authenticated S3 client."""
+    """Returns an authenticated S3 client outside the local desktop runtime."""
+    if os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in ("1", "true", "yes"):
+        return None
+
     access_key = os.environ.get('AWS_ACCESS_KEY_ID')
     secret_key = os.environ.get('AWS_SECRET_ACCESS_KEY')
     region = os.environ.get('AWS_REGION', 'eu-west-3')
