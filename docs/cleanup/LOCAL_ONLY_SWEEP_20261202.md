@@ -50,3 +50,7 @@ Managed desktop now rejects completion-webhook URLs at submission and does not d
 ## Desktop authentication cleanup
 
 The dashboard provider now reads only local runtime configuration, fixes billing and managed account flags off, and no longer processes hosted login redirects or calls hosted authentication endpoints. The API client no longer reads or transmits the legacy hosted bearer token; stored values are not deleted. The separate per-launch `X-Clippy-Token` mechanism in `DesktopRuntimeGate` and media token handling remain. The old billing UI components and conditional backend/cloud code still exist and require further removal; this change does not complete hosted cleanup. Dashboard tests (23), targeted ESLint, and production build passed. No installer was rebuilt or live session tested.
+
+## Hosted startup retirement
+
+Hosted billing can no longer be enabled by `BILLING_ENABLED` in desktop or standalone startup. Removed cloud startup imports, cloud lifespan initialization and managed provider-key resolution; local job recovery, Library startup and Gemini header/environment precedence remain tested. Backend suite: 1,481 passed, 32 skipped, one warning; MCP stdio excluded. Focused startup, Library and security checks also passed. The `cloud/` source and many unreachable billing branches and dashboard billing components still remain and must be removed; this is not complete hosted-code removal. No current installer acceptance was performed.

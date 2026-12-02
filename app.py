@@ -205,19 +205,10 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-# ---- Cloud billing (paid / managed-keys) integration --------------------------
-# All paid-mode code lives in the optional `cloud/` package and is imported ONLY
-# when BILLING_ENABLED is set. With the flag off, the app behaves exactly as the
-# self-hosted BYOK app does today (no extra dependencies required).
+# Hosted billing is retired; retained branches are awaiting removal.
 def _billing_enabled_from_env(environ=None):
-    """Desktop mode is always local, regardless of inherited or dotenv flags."""
-    env = os.environ if environ is None else environ
-    desktop_mode = (
-        env.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in ("1", "true", "yes")
-    )
-    if desktop_mode:
-        return False
-    return env.get("BILLING_ENABLED", "").lower() in ("1", "true", "yes")
+    """Hosted billing is retired; inherited settings cannot reactivate it."""
+    return False
 
 
 BILLING_ENABLED = _billing_enabled_from_env()
@@ -243,20 +234,15 @@ SOURCE_RETENTION_SECONDS = int(
 # Force full pipeline logs to the client even under billing (local debugging).
 DEBUG_LOGS = os.environ.get("DEBUG_LOGS", "").lower() in ("1", "true", "yes")
 
-if BILLING_ENABLED:
-    import cloud
-    from cloud import managed_keys, metering as _metering, config as _cloud_config, alerts as _alerts
-    from cloud.auth import get_current_user_optional
-else:
-    cloud = None
-    managed_keys = None
-    _metering = None
-    _cloud_config = None
-    _alerts = None
+cloud = None
+managed_keys = None
+_metering = None
+_cloud_config = None
+_alerts = None
 
-    async def get_current_user_optional(request: Request):
-        # No-op dependency in self-host mode: every request is anonymous / BYOK.
-        return None
+
+async def get_current_user_optional(request: Request):
+    return None
 
 
 async def _user_from_request(request: Request):
@@ -265,40 +251,13 @@ async def _user_from_request(request: Request):
 
 
 async def resolve_gemini(request: Request) -> Optional[str]:
-    """Resolve the Gemini API key for a request.
-
-    Cloud (hosted) is PAID-ONLY: there is no BYOK for the core pipeline, so the
-    ``X-Gemini-Key`` header is ignored — an entitled user (active plan or trial)
-    gets the managed server key, everyone else gets ``None`` (→ 402, start trial).
-    Self-host keeps BYOK: header wins, else the env fallback.
-    """
-    if BILLING_ENABLED:
-        user = await _user_from_request(request)
-        if managed_keys.has_active_entitlement(user):
-            return managed_keys.gemini_key()
-        return None
-    header = request.headers.get("X-Gemini-Key")
-    if header:
-        return header
-    return os.environ.get("GEMINI_API_KEY")
+    """Resolve the local Gemini key from the request or environment."""
+    return request.headers.get("X-Gemini-Key") or os.environ.get("GEMINI_API_KEY")
 
 
 async def resolve_upload_post(request: Request, body_key: Optional[str] = None):
-    """Resolve the Upload-Post key and the profile to post as.
-
-    Returns ``(api_key, forced_profile_username_or_None)``. Cloud is paid-only:
-    an entitled user gets the managed key + their own forced profile (body key /
-    user_id ignored); a non-entitled user gets ``(None, None)``. Self-host keeps
-    BYOK: header, then body key, then env.
-    """
-    if BILLING_ENABLED:
-        user = await _user_from_request(request)
-        if managed_keys.has_active_entitlement(user):
-            profile = await cloud.social_profiles.ensure_profile(user)
-            return managed_keys.upload_post_key(), profile
-        return None, None
-    header = request.headers.get("X-Upload-Post-Key")
-    key = header or body_key or os.environ.get("UPLOAD_POST_API_KEY")
+    """Resolve a local key for the deferred standalone thumbnail integration."""
+    key = request.headers.get("X-Upload-Post-Key") or body_key or os.environ.get("UPLOAD_POST_API_KEY")
     return key, None
 
 
@@ -2766,14 +2725,13 @@ async def lifespan(app: FastAPI):
     _recover_jobs_from_disk()
     # Re-enqueue jobs that were mid-processing when we stopped (redeploy). Their
     # reservations must survive the orphan sweep so the resumed run can settle them.
-    _resumed_reservation_ids = _resume_interrupted_jobs()
+    _resume_interrupted_jobs()
     _reconcile_community_candidate_generations()
-    if not BILLING_ENABLED:
-        active_library_jobs = {
-            job_id for job_id, job in jobs.items()
-            if job.get("status") in {"queued", "processing"}
-        }
-        local_library.mark_interrupted_projects(active_library_jobs)
+    active_library_jobs = {
+        job_id for job_id, job in jobs.items()
+        if job.get("status") in {"queued", "processing"}
+    }
+    local_library.mark_interrupted_projects(active_library_jobs)
     # Deploy handover: claim the marker (any older instance sees it and drains),
     # keep watching it in case a newer one appears, keep looking for manifests
     # left behind, and drain instead of dying on docker stop.
@@ -2784,24 +2742,6 @@ async def lifespan(app: FastAPI):
     # Start worker and cleanup
     worker_task = asyncio.create_task(process_queue())
     cleanup_task = asyncio.create_task(cleanup_jobs())
-    if BILLING_ENABLED:
-        await cloud.setup_async(app, keep_reservation_ids=_resumed_reservation_ids)
-        # Account erasure lives in cloud/, which can't import app.py; hand it the
-        # one thing only this module can do — wipe the local working files.
-        cloud.account.register_local_purge(_purge_local_jobs_for_user)
-        # Same arrangement for the watermark: when a user upgrades, cloud/videos
-        # re-points their clips at the clean twins in R2 and hands us each
-        # one so the working copy (and an open dashboard) follows.
-        cloud.videos.register_local_unmark(_unmark_local_job)
-        # Autopilot: watch connected YouTube channels for new videos. Paused
-        # while this instance drains so only the new container submits jobs.
-        cloud.autopilot.start(app, is_active=lambda: not _draining)
-        # Welcome / first-clip / win-back emails (cloud/lifecycle.py).
-        cloud.lifecycle.start(is_active=lambda: not _draining)
-        # Nag on Telegram while the residential proxy is down/out of credits —
-        # a single job-failure alert is easy to miss and ingest stays broken
-        # until someone tops the balance up.
-        asyncio.create_task(_alerts.proxy_watch_loop())
     try:
         yield
     finally:
@@ -2811,10 +2751,6 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(community_highlights_router)
-
-# Cloud mode: attach middleware + routers at import time (before the app serves).
-if BILLING_ENABLED:
-    cloud.setup_sync(app)
 
 # Agent integration is deferred for the managed desktop prototype.
 if not _DESKTOP_MODE:

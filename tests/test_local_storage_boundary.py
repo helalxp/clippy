@@ -22,7 +22,7 @@ def test_backend_startup_respects_desktop_dotenv_boundary(tmp_path, desktop):
     env.pop("AWS_ACCESS_KEY_ID", None)
     env.update({
         "CLIPPY_DESKTOP_MODE": "1" if desktop else "0",
-        "BILLING_ENABLED": "1" if desktop else "0",
+        "BILLING_ENABLED": "1",
         "GEMINI_API_KEY": "local-key",
         "PYTHONPATH": str(ROOT),
         "OUTPUT_DIR": str(tmp_path / "output"),
@@ -88,7 +88,7 @@ def test_tauri_supervisor_forces_local_billing_mode():
     assert '.env("BILLING_ENABLED", "0")' in source
 
 
-def test_desktop_mode_overrides_hosted_billing_flag():
+def test_hosted_billing_flag_cannot_enable_retired_hosted_mode():
     import app
 
     assert app._billing_enabled_from_env({
@@ -102,7 +102,7 @@ def test_desktop_mode_overrides_hosted_billing_flag():
     assert app._billing_enabled_from_env({
         "CLIPPY_DESKTOP_MODE": "0",
         "BILLING_ENABLED": "1",
-    }) is True
+    }) is False
 
 
 def test_local_generation_has_no_implicit_s3_archive():
@@ -129,3 +129,13 @@ def test_retired_ugc_and_gallery_routes_are_not_registered():
     paths = app.app.openapi()["paths"]
     assert not any(path.startswith("/api/saasshorts/") for path in paths)
     assert "/video/{video_id}" not in paths
+
+
+def test_local_provider_key_resolution_preserves_header_precedence(monkeypatch):
+    import asyncio
+    import app
+
+    monkeypatch.setenv("GEMINI_API_KEY", "environment-key")
+    request = SimpleNamespace(headers={"X-Gemini-Key": "request-key"})
+    assert asyncio.run(app.resolve_gemini(request)) == "request-key"
+    assert asyncio.run(app.resolve_gemini(SimpleNamespace(headers={}))) == "environment-key"

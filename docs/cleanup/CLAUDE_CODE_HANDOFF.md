@@ -63,3 +63,5 @@ See `LOCAL_ONLY_SWEEP_20261202.md` for the current inventory, confirmed orphan r
 ## Desktop sweep continuation
 
 The latest local desktop publishing and thumbnail isolation, retained hosted/cloud source, network inventory, and fresh test results are in `LOCAL_ONLY_SWEEP_20261202.md`. Rebuild and validate the installer after these changes; do not claim hosted source removal or an exhaustive network audit.
+
+Hosted startup is now disabled in both backend modes and its startup imports/tasks and managed key resolution were removed. The cloud directory and many unreachable backend and dashboard billing branches remain; see the latest sweep inventory for tests and outstanding work. Do not claim the hosted code cleanup is complete.
