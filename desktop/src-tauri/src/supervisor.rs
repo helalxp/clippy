@@ -261,7 +261,7 @@ const HOSTED_ENVIRONMENT_DENYLIST: &[&str] = &[
 ];
 
 fn remove_hosted_environment(command: &mut Command) {
-    for name in HOSTED_ENVIRONMENT_DENYLIST {
+    for &name in HOSTED_ENVIRONMENT_DENYLIST {
         command.env_remove(name);
     }
 }
@@ -1126,6 +1126,35 @@ mod managed_path_tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hosted_environment_values_are_removed_from_desktop_children() {
+        use std::{ffi::OsStr, process::Command};
+
+        let mut command = Command::new("clippy-test-child");
+        for &name in super::HOSTED_ENVIRONMENT_DENYLIST {
+            command.env(name, "ambient-hosted-value");
+        }
+        command.env("GEMINI_API_KEY", "local-byok-value");
+
+        super::remove_hosted_environment(&mut command);
+
+        for &name in super::HOSTED_ENVIRONMENT_DENYLIST {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == OsStr::new(name) && value.is_none()),
+                "{name} must be removed from the desktop child environment"
+            );
+        }
+        assert!(
+            command.get_envs().any(|(key, value)| {
+                key == OsStr::new("GEMINI_API_KEY")
+                    && value == Some(OsStr::new("local-byok-value"))
+            }),
+            "the local BYOK contract must remain intact"
+        );
     }
 }
 
