@@ -2,6 +2,8 @@
 
 Updated 2026-12-02. Read this alongside `CLIPPY_CLEANUP_MASTER.md`; this file is the current operational handoff if older audit entries conflict with it.
 
+**Latest owner direction:** Pause further cloud-directory and billing-branch removal. Continue dead-code/network review, Library archive recovery, and Windows validation; see `NETWORK_RECOVERY_HANDOFF.md`.
+
 ## Working state and instructions
 
 - Work in the local repository `D:\openshorts` on `cleanup/fresh-start-mainline`. The owner explicitly changed the earlier GitHub-first instruction to local work. Do not push or modify the online repository without a new instruction.
@@ -65,3 +67,7 @@ See `LOCAL_ONLY_SWEEP_20261202.md` for the current inventory, confirmed orphan r
 The latest local desktop publishing and thumbnail isolation, retained hosted/cloud source, network inventory, and fresh test results are in `LOCAL_ONLY_SWEEP_20261202.md`. Rebuild and validate the installer after these changes; do not claim hosted source removal or an exhaustive network audit.
 
 Hosted startup is now disabled in both backend modes and its startup imports/tasks and managed key resolution were removed. The cloud directory and many unreachable backend and dashboard billing branches remain; see the latest sweep inventory for tests and outstanding work. Do not claim the hosted code cleanup is complete.
+
+## Network and recovery update
+
+See `NETWORK_RECOVERY_HANDOFF.md` for the current static network inventory, Library retry/delete safeguards, validation and limitations. An integrated test recovered a protected clip after simulated restart into a real temporary Library; protected deletion was rejected first. Rebuild and test a new installer before accepting the runtime.

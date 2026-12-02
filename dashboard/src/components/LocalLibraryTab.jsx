@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Archive, ArrowRightLeft, ChevronLeft, Download, Film, FolderOpen, HardDrive, Loader2, Pencil, Save, Trash2, X } from 'lucide-react';
 import { apiFetch, apiJson } from '../lib/api';
 import { getApiUrl } from '../config';
+import { recoveryNeeded, recoveryMessage } from '../lib/recovery';
 
 const PLATFORM_KEYS = ['youtube', 'instagram', 'tiktok'];
 const invoke = (...args) => window.__TAURI__?.core?.invoke?.(...args);
@@ -222,6 +223,28 @@ export default function LocalLibraryTab() {
     }
   };
 
+  const retryArchive = async () => {
+    if (!selected || busy) return;
+    setBusy('recover');
+    setError('');
+    setNotice('');
+    try {
+      const project = await apiJson(`/api/library/projects/${encodeURIComponent(selected.project_id)}/sync`, { method: 'POST' });
+      await openProject(project);
+      const result = recoveryMessage(project);
+      if (result.ok) {
+        await loadProjects();
+        setNotice(result.text);
+      } else {
+        setError(result.text);
+      }
+    } catch (err) {
+      setError(err?.detail || err?.message || 'Could not recover this project. Your working files are protected.');
+    } finally {
+      setBusy('');
+    }
+  };
+
   const showInFolder = async (path) => {
     if (!isDesktop()) return;
     try {
@@ -369,12 +392,17 @@ export default function LocalLibraryTab() {
             )}
           </div>
           <div className="flex flex-wrap gap-2">
+            {recoveryNeeded(selected) && (
+              <button onClick={retryArchive} disabled={busy !== ''} className="btn-primary px-3 py-2 text-xs">
+                {busy === 'recover' ? <Loader2 size={14} className="animate-spin" /> : <Archive size={14} />} retry recovery
+              </button>
+            )}
             <button onClick={() => setRenaming(true)} className="btn-ghost px-3 py-2 text-xs"><Pencil size={14} /> rename</button>
             {isDesktop() && <button onClick={() => showInFolder(selected.storage_path)} className="btn-ghost px-3 py-2 text-xs"><FolderOpen size={14} /> show in folder</button>}
             <button onClick={downloadAll} disabled={busy !== '' || !(selected.clips || []).length} className="btn-ghost px-3 py-2 text-xs">
               {busy === 'zip' ? <Loader2 size={14} className="animate-spin" /> : <Archive size={14} />} download project
             </button>
-            <button onClick={deleteProject} disabled={busy !== ''} className="btn-ghost px-3 py-2 text-xs text-danger"><Trash2 size={14} /> delete</button>
+            <button onClick={deleteProject} disabled={busy !== '' || recoveryNeeded(selected)} className="btn-ghost px-3 py-2 text-xs text-danger"><Trash2 size={14} /> delete</button>
           </div>
         </div>
 
@@ -397,7 +425,7 @@ export default function LocalLibraryTab() {
                   : selected.status === 'failed'
                     ? 'Generation failed before any clips could be saved.'
                     : selected.status === 'archive_failed'
-                      ? 'Clips were generated, but archiving failed. Return to the active project and retry the Library sync.'
+                      ? 'Clips were generated, but archiving failed. Retry recovery here; working files remain protected.'
                       : 'No clips remain in this project.'}
             </p>
           </div>

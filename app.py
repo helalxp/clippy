@@ -4144,6 +4144,10 @@ async def update_local_library_settings(request: Request):
         raise HTTPException(status_code=400, detail="Invalid Library settings.")
 
 
+def _with_archive_pending(project, project_id):
+    return {**project, "archive_pending": _job_has_unarchived_output(project_id)}
+
+
 @app.get("/api/library/projects")
 async def local_library_projects():
     if BILLING_ENABLED:
@@ -4168,7 +4172,8 @@ async def local_library_projects():
         except (ValueError, OSError, FileNotFoundError) as error:
             print(f"⚠️ Could not import existing job {job_id} into Library: {error}")
     return {
-        "projects": local_library.list_projects(),
+        "projects": [_with_archive_pending(project, project["project_id"])
+                     for project in local_library.list_projects()],
         "storage_root": str(local_library.root),
         "data_directory": str(Path(DATA_DIR).expanduser().resolve()),
     }
@@ -4183,20 +4188,20 @@ async def sync_local_library_project(project_id: str):
     job = jobs.get(project_id)
     if not job or job.get("status") != "completed":
         try:
-            return local_library.get_project(project_id)
+            return _with_archive_pending(local_library.get_project(project_id), project_id)
         except (ValueError, FileNotFoundError):
             raise HTTPException(status_code=404, detail="Completed local project is not available to sync.")
     output_dir = job.get("output_dir") or os.path.join(OUTPUT_DIR, project_id)
     if not os.path.isdir(output_dir):
         try:
-            return local_library.get_project(project_id)
+            return _with_archive_pending(local_library.get_project(project_id), project_id)
         except (ValueError, FileNotFoundError):
             raise HTTPException(status_code=404, detail="Project files have expired and no Library archive exists.")
     try:
         if (not _job_has_unarchived_output(project_id)
                 and not local_library.needs_sync(project_id, output_dir, job, job.get("result"))):
-            return local_library.get_project(project_id)
-        return _archive_local_job(project_id, output_dir, job, job.get("result"))
+            return _with_archive_pending(local_library.get_project(project_id), project_id)
+        return _with_archive_pending(_archive_local_job(project_id, output_dir, job, job.get("result")), project_id)
     except (OSError, ValueError, FileNotFoundError) as error:
         print(f"⚠️ Local Library sync failed for {project_id}: {error}")
         raise HTTPException(status_code=500, detail="Could not synchronize this project to the Library.")
@@ -4207,7 +4212,7 @@ async def local_library_project(project_id: str):
     if BILLING_ENABLED:
         raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
-        return local_library.get_project(project_id)
+        return _with_archive_pending(local_library.get_project(project_id), project_id)
     except (ValueError, FileNotFoundError):
         raise HTTPException(status_code=404, detail="Project not found.")
 
@@ -4337,6 +4342,9 @@ async def delete_local_library_project(project_id: str):
     if BILLING_ENABLED:
         raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
+        local_library._project_dir(project_id)
+        if _job_has_unarchived_output(project_id):
+            raise HTTPException(status_code=409, detail="Recover the pending archive before deleting this project.")
         local_library.delete_project(project_id)
         return {"deleted": True, "project_id": project_id}
     except ValueError:
