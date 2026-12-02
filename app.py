@@ -1,4 +1,25 @@
 import os
+
+def _desktop_mode_enabled(environ=None):
+    """Return whether this process is running inside the managed desktop app."""
+    env = os.environ if environ is None else environ
+    return env.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
+def _billing_enabled_from_env(environ=None):
+    """Desktop mode is always local, regardless of inherited or dotenv flags."""
+    env = os.environ if environ is None else environ
+    if _desktop_mode_enabled(env):
+        return False
+    return env.get("BILLING_ENABLED", "").lower() in ("1", "true", "yes")
+
+
+# Set this before importing modules that may load .env themselves. python-dotenv
+# does not overwrite an existing environment value, so stale BILLING_ENABLED=1
+# in a developer .env cannot turn the managed desktop runtime into hosted mode.
+_DESKTOP_MODE = _desktop_mode_enabled()
+if _DESKTOP_MODE:
+    os.environ["BILLING_ENABLED"] = "0"
 import logging
 import llm_backend
 import re
@@ -200,7 +221,7 @@ for _stream in (sys.stdout, sys.stderr):
 # All paid-mode code lives in the optional `cloud/` package and is imported ONLY
 # when BILLING_ENABLED is set. With the flag off, the app behaves exactly as the
 # self-hosted BYOK app does today (no extra dependencies required).
-BILLING_ENABLED = os.environ.get("BILLING_ENABLED", "").lower() in ("1", "true", "yes")
+BILLING_ENABLED = _billing_enabled_from_env()
 
 # Job/file retention (issue #46). Self-host defaults to 24h: the 1h sweep kept
 # deleting finished projects under users who never touched their env, and the
