@@ -22,3 +22,11 @@ Scope: initial pass on the local `cleanup/fresh-start-mainline` working tree. Th
 - Dashboard: 22 tests passed and production build succeeded.
 - Focused Python split-layout, layout-picker, screencast-layout and local-storage-boundary suite: 83 passed.
 - These source checks do not verify an installer rebuilt after this pass or prove every feature works.
+
+## Follow-up sweep
+
+The social analytics UI had no remaining callers, and its three API routes, refresh worker, `social_metrics.py`, and module-only tests were removed. Shared scheduling authorization, rate limit, vendor helper and scheduling routes remain and are covered by tenant-isolation tests. The old hosted `examples/n8n` and `skills/openshorts` integrations were removed; their sources remain in Git history. Root and desktop setup docs now describe the local prototype and provider configuration.
+
+The remaining hosted billing/cloud branches, Cloud analytics source, publishing UI/routes, and orphan hosted account components have not yet been removed or fully audited. Removing them safely still requires tracing shared paths and tests; do not describe the full local-only sweep as complete. A fresh packaged installer must be built and tested after source changes. The first broad Python run stopped at a Community Highlights candidate timing assertion (341 passed, 14 skipped); the failing test passed when rerun in isolation with route tests (19 passed). Record the full-suite rerun result separately.
+
+The full backend rerun passed: 1,488 passed, 32 skipped, with `tests/test_mcp_stdio.py` excluded. Subsequently removed the disconnected hosted cancellation and account-deletion views and their UI-only assertions; server-side erasure and cancellation tests remain. Focused account, cancellation, social isolation and route tests then passed (46 passed, 1 skipped). These checks do not validate a new installer. Hosted cloud branches, publishing and the outbound audit remain open.

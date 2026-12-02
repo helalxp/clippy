@@ -4,3 +4,14 @@ def test_public_website_tool_routes_are_not_registered():
     paths = app.app.openapi()["paths"]
     assert "/api/tools/youtube-transcript" not in paths
     assert "/api/tools/youtube-metadata" not in paths
+
+
+def test_retired_social_analytics_routes_are_absent_but_scheduling_remains():
+    import app
+
+    paths = app.app.openapi()["paths"]
+    assert "/api/social/analytics" not in paths
+    assert "/api/social/analytics/posts" not in paths
+    assert "/api/social/analytics/impressions" not in paths
+    assert "/api/social/scheduled" in paths
+    assert "/api/social/scheduled/{job_id}" in paths
