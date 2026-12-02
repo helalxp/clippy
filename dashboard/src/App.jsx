@@ -367,6 +367,10 @@ function App() {
   });
   const [processingMedia, setProcessingMedia] = useState(null);
   const [activeTab, setActiveTab] = useState('dashboard'); // dashboard, settings
+  const [communityHighlightsVisited, setCommunityHighlightsVisited] = useState(false);
+  useEffect(() => {
+    if (activeTab === 'community-highlights') setCommunityHighlightsVisited(true);
+  }, [activeTab]);
   // Community Highlights actions are gated by the connected provider matching
   // the entered stream URL, not by the separate Clippy cloud-account session.
   const [communityProviderConnections, setCommunityProviderConnections] = useState(undefined);
@@ -1631,8 +1635,8 @@ function App() {
         <div className="flex-1 overflow-hidden relative">
 
           {/* View: Community Highlights */}
-          {activeTab === 'community-highlights' && (
-            <div className="h-full overflow-y-auto custom-scrollbar p-4 sm:p-8 animate-fade">
+          {(communityHighlightsVisited || activeTab === 'community-highlights') && (
+            <div hidden={activeTab !== 'community-highlights'} className="h-full overflow-y-auto custom-scrollbar p-4 sm:p-8 animate-fade">
               <div className="max-w-5xl mx-auto space-y-5">
                 <div className="space-y-2">
                   <p className="eyebrow flex items-center gap-2"><MessageCircle size={12} /> 12 · COMMUNITY HIGHLIGHTS</p>
@@ -1642,7 +1646,7 @@ function App() {
                   </p>
                 </div>
                 <CommunityHighlightsConnections onConnectionsChange={setCommunityProviderConnections} />
-                <CommunityHighlightsMonitor connections={communityProviderConnections} geminiApiKey={apiKey} onOpenJob={openCommunityHighlightJob} />
+                <CommunityHighlightsMonitor isVisible={activeTab === 'community-highlights'} connections={communityProviderConnections} geminiApiKey={apiKey} onOpenJob={openCommunityHighlightJob} />
                 <p className="text-xs text-muted">Generated Shorts open in Omniclips’ results screen. Publishing is always a separate action.</p>
               </div>
             </div>

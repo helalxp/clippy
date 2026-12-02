@@ -31,7 +31,7 @@ const formatDuration = (seconds) => {
   return minutes ? `${minutes}m ${remainder}s` : `${remainder}s`;
 }
 
-export default function CommunityHighlightsMonitor({ connections, onOpenJob, geminiApiKey }) {
+export default function CommunityHighlightsMonitor({ connections, onOpenJob, geminiApiKey, isVisible }) {
   const [streamUrl, setStreamUrl] = useState('');
   const [sessions, setSessions] = useState([]);
   const [captures, setCaptures] = useState([]);
@@ -118,6 +118,7 @@ export default function CommunityHighlightsMonitor({ connections, onOpenJob, gem
   }, [candidates, previewCandidateId, closeCandidatePreview]);
 
   useEffect(() => {
+    if (!isVisible) return;
     for (const candidate of candidates) {
       const jobId = candidate.generation_job_id;
       if (
@@ -131,7 +132,7 @@ export default function CommunityHighlightsMonitor({ connections, onOpenJob, gem
         break;
       }
     }
-  }, [candidates, onOpenJob]);
+  }, [candidates, onOpenJob, isVisible]);
 
   const streamReference = parseCommunityHighlightsStreamUrl(streamUrl);
   const providerConnection = streamReference ? connections?.[streamReference.provider] : null;
