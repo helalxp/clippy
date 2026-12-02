@@ -1,12 +1,10 @@
-# Clippy native Windows desktop
+# Omniclips Windows desktop
 
-Clippy is the native Windows desktop distribution maintained in this repository. The desktop app is separate from the Docker Compose workflow documented in the repository root.
+Omniclips is the provisional name of the local Windows desktop prototype. Build the installer from the current local source as described below; older releases do not represent this cleanup branch.
 
-## Download and install
+## Installation
 
-**Current stable release: [Clippy v0.2.3](https://github.com/helalxp/clippy/releases/tag/v0.2.3)**
-
-Download and run the [x64 NSIS installer](https://github.com/helalxp/clippy/releases/download/v0.2.3/Clippy_0.2.3_x64-setup.exe). The installer is per-user and installs without requiring Docker Desktop, WSL2, system Python, or system Node.js.
+Run the NSIS installer produced by the local build. Validate the build result and installer timestamp before installing. The installer is per-user and manages its own runtime.
 
 The first launch requires an internet connection. Clippy extracts its application payload and runs the managed runtime setup. It selects the CPU Python package by default, or the CUDA 12.8 package when the NVIDIA driver and GPU compute capability meet the supported checks. It then provisions the remaining private components, verifies them, and writes the runtime manifest only after health checks pass.
 
@@ -79,7 +77,7 @@ cd desktop/src-tauri
 cargo tauri dev
 ```
 
-The packaged dashboard receives its backend URL and per-launch API token from the desktop supervisor. The regular web/Docker development build continues to use the Vite proxy.
+The packaged dashboard receives its backend URL and per-launch API token from the desktop supervisor. The dashboard development server uses the Vite proxy.
 
 ## CI and release gates
 
@@ -93,13 +91,7 @@ The smoke test is deliberately stronger than a script syntax test. It extracts t
 See [RELEASING.md](../RELEASING.md), the [first-run setup contract](FIRST_RUN_SETUP_CONTRACT.md), and the [Windows installer operations runbook](../docs/architecture/windows-installer-operations-runbook.md) before changing packaging or release logic.
 
 
-## Current merged baseline
 
-The v0.2.3 installer implementation is included in `main`. The two promotion
-PRs are [#14](https://github.com/helalxp/clippy/pull/14) and
-[#3](https://github.com/helalxp/clippy/pull/3). The post-integration Windows
-validation and general CI passed on integration commit
-`6873f5dcc101f8af804481d2434cdf05900e95a5`; main CI also passed after merge.
-See [the release procedure](../RELEASING.md) for exact merge commits and run
-links. Whisper model selection remains a separate issue and is not claimed as
-fixed by v0.2.3.
+## Community Highlights configuration
+
+The local installer build reads `CLIPPY_TWITCH_CLIENT_ID`, `CLIPPY_GOOGLE_OAUTH_CLIENT_ID`, and `CLIPPY_GOOGLE_OAUTH_CLIENT_SECRET` from its process environment. The Google values must be configured together. GitHub Actions supplies these from repository variables; a local shell does not receive them automatically. Without the relevant provider configuration, the installer can run and record a rolling buffer but provider sign-in and chat monitoring are unavailable. Do not print or commit configuration values. Test provider sign-in in the resulting installer.

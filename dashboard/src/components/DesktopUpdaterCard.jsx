@@ -122,7 +122,7 @@ export default function DesktopUpdaterCard() {
             throw new Error('The service recovery handler is unavailable.');
           }
           await window.__CLIPPY_RESTORE_SERVICES__();
-          message += ' Clippy services were restarted.';
+          message += ' Omniclips services were restarted.';
         } catch (recoveryError) {
           message += ' Service recovery failed: ' + (recoveryError?.message || String(recoveryError));
         }
@@ -146,7 +146,7 @@ export default function DesktopUpdaterCard() {
             <RefreshCw size={16} className="text-brass" />
           </div>
           <div>
-            <h2 className="text-base font-medium text-ink">Clippy updates</h2>
+            <h2 className="text-base font-medium text-ink">Omniclips updates</h2>
             <p className="text-xs text-muted">Installed version: {version || 'Checking…'}</p>
           </div>
         </div>
@@ -204,7 +204,7 @@ export default function DesktopUpdaterCard() {
           </button>
         ) : null}
         {phase === 'checking' && <span className="text-xs text-muted py-2">Checking for updates…</span>}
-        {phase === 'preparing' && <span className="text-xs text-muted py-2">Checking that Clippy is idle…</span>}
+        {phase === 'preparing' && <span className="text-xs text-muted py-2">Checking that Omniclips is idle…</span>}
         {phase === 'installing' && <span className="text-xs text-muted py-2">Launching the Windows installer…</span>}
       </div>
     </section>

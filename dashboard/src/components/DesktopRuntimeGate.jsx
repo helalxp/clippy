@@ -32,10 +32,10 @@ function installLocalApiAuth(token, baseUrl) {
 async function startAndConfigureServices(invoke, startCommand = 'start_services') {
   const services = await invoke(startCommand);
   if (!services?.backend_url) {
-    throw new Error('Clippy services started without returning a backend address.');
+    throw new Error('Omniclips services started without returning a backend address.');
   }
   const token = await invoke('get_api_token');
-  if (!token) throw new Error('Clippy did not provide its per-launch local API token.');
+  if (!token) throw new Error('Omniclips did not provide its per-launch local API token.');
 
   window.__CLIPPY_API_BASE_URL__ = services.backend_url;
   window.__CLIPPY_RENDERER_URL__ = services.renderer_url || '';
@@ -60,7 +60,7 @@ export default function DesktopRuntimeGate({ children }) {
   const [state, setState] = useState({
     status: isDesktop ? 'checking' : 'ready',
     phase: 'startup',
-    stage: 'Checking your Clippy installation…',
+    stage: 'Checking your Omniclips installation…',
     component: '',
     progress: null,
     error: '',
@@ -86,7 +86,7 @@ export default function DesktopRuntimeGate({ children }) {
       ...current,
       status: 'checking',
       phase: 'startup',
-      stage: 'Checking your Clippy installation…',
+      stage: 'Checking your Omniclips installation…',
       error: '',
     }));
 
@@ -112,7 +112,7 @@ export default function DesktopRuntimeGate({ children }) {
         ...current,
         status: 'starting',
         phase: 'startup',
-        stage: 'Starting Clippy services…',
+        stage: 'Starting Omniclips services…',
       }));
       await startAndConfigureServices(invoke);
 
@@ -166,7 +166,7 @@ export default function DesktopRuntimeGate({ children }) {
         ...current,
         status: 'setup-required',
         phase: current.phase === 'startup' ? 'setup' : current.phase,
-        stage: 'Clippy could not finish preparing this computer.',
+        stage: 'Omniclips could not finish preparing this computer.',
         error: message,
       }));
     }
@@ -232,7 +232,7 @@ export default function DesktopRuntimeGate({ children }) {
           <div className="mb-9 flex items-center gap-3">
             <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-amber-300/20 bg-amber-300/10 text-xl font-semibold text-amber-200">C</div>
             <div>
-              <div className="text-lg font-semibold tracking-tight">Clippy</div>
+              <div className="text-lg font-semibold tracking-tight">Omniclips</div>
               <div className="text-[10px] uppercase tracking-[0.24em] text-white/35">
                 {firstRun ? 'First-run setup' : 'Desktop startup'}
               </div>
@@ -251,7 +251,7 @@ export default function DesktopRuntimeGate({ children }) {
               </span>
             </div>
             <h1 className="mb-3 text-2xl font-semibold leading-tight tracking-tight sm:text-3xl">
-              {failed ? 'We need to fix one thing.' : firstRun ? 'Getting Clippy ready.' : 'Starting Clippy.'}
+              {failed ? 'We need to fix one thing.' : firstRun ? 'Getting Omniclips ready.' : 'Starting Omniclips.'}
             </h1>
             <p className="min-h-12 text-sm leading-6 text-white/55">{state.stage}</p>
           </div>
@@ -281,7 +281,7 @@ export default function DesktopRuntimeGate({ children }) {
                     ))}
                   </div>
                   <p className="pt-2 text-xs leading-5 text-white/35">
-                    Clippy is preparing the required runtimes in the background, without opening a command window.
+                    Omniclips is preparing the required runtimes in the background, without opening a command window.
                   </p>
                 </>
               ) : (
@@ -308,7 +308,7 @@ export default function DesktopRuntimeGate({ children }) {
         </div>
         <div className="flex items-center justify-between border-t border-white/[0.07] px-7 py-4 text-[10px] uppercase tracking-widest text-white/25 sm:px-10">
           <span>Local-first · Private by design</span>
-          <span>Clippy Desktop</span>
+          <span>Omniclips Desktop</span>
         </div>
       </section>
       <style>{`@keyframes setup-progress { 0% { transform: translateX(-110%); } 100% { transform: translateX(340%); } }`}</style>

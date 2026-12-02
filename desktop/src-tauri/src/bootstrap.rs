@@ -250,6 +250,8 @@ impl Bootstrap {
         command
             .env("PYTHONNOUSERSITE", "1")
             .env("PYTHONUTF8", "1")
+            .env("CLIPPY_DESKTOP_MODE", "1")
+            .env("BILLING_ENABLED", "0")
             .env("CLIPPY_DATA_DIR", &self.config.data_root)
             .env("OUTPUT_DIR", self.config.data_root.join("output"))
             .env("UPLOAD_DIR", self.config.data_root.join("uploads"))
@@ -479,6 +481,8 @@ mod tests {
                 .map(|value| value.to_os_string())
         };
         assert_eq!(env_value("CLIPPY_DATA_DIR"), Some(data_root.clone().into_os_string()));
+        assert_eq!(env_value("CLIPPY_DESKTOP_MODE"), Some("1".into()));
+        assert_eq!(env_value("BILLING_ENABLED"), Some("0".into()));
         assert_eq!(env_value("OUTPUT_DIR"), Some(data_root.join("output").into_os_string()));
         assert_eq!(env_value("UPLOAD_DIR"), Some(data_root.join("uploads").into_os_string()));
         assert_eq!(env_value("CLIPPY_LIBRARY_DIR"), Some(data_root.join("library").into_os_string()));
@@ -487,6 +491,25 @@ mod tests {
             env_value("REFERENCE_TEMPLATES_DIR"),
             Some(data_root.join("reference_templates").into_os_string())
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn runtime_validation_child_receives_desktop_local_mode() {
+        let root = temp_root();
+        fs::create_dir_all(&root).unwrap();
+        let bootstrap = Bootstrap::new(BootstrapConfig {
+            runtime_root: root.join("runtime"),
+            manifest_path: root.join("runtime-manifest.json"),
+            data_root: root.join("data"),
+        });
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let mut command = bootstrap.command(&shell);
+        command.args(["-NoProfile", "-Command", "$env:CLIPPY_DESKTOP_MODE + ':' + $env:BILLING_ENABLED"]);
+        let output = checked_output(&mut command, Duration::from_secs(10)).unwrap();
+        assert_eq!(output.trim(), "1:0");
         fs::remove_dir_all(root).unwrap();
     }
 

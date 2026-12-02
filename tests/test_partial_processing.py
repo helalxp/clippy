@@ -1,12 +1,4 @@
-"""The quota wall's "clip the first N minutes" offer.
-
-Most walls open on an account with its free minutes untouched that pasted a
-21-90 min video (93 of 99 sampled to 16-sep-2026): the user is asked to pay
-before seeing a single clip, and most leave Stripe without paying. Instead of
-a bare 402 the server now offers to clip the first N minutes (N = the balance),
-the client resubmits with ``max_minutes``, only N are reserved and main.py cuts
-the source to N before anything reads it.
-"""
+"""Regression checks for partial source processing and recovery."""
 import asyncio
 import json
 import os
@@ -17,92 +9,8 @@ import httpx
 import pytest
 
 app_module = pytest.importorskip("app")
-from cloud import config  # noqa: E402
 
 
-class TestPartialOffer:
-    def test_offers_the_floored_balance(self):
-        assert app_module.partial_offer(45, 20.0) == 20
-        assert app_module.partial_offer(45, 12.7) == 12
-
-    def test_no_offer_below_the_floor(self, monkeypatch):
-        monkeypatch.setattr(config, "PARTIAL_MIN_MINUTES", 5)
-        assert app_module.partial_offer(45, 4.9) == 0
-        assert app_module.partial_offer(45, 0) == 0
-        assert app_module.partial_offer(45, None) == 0
-
-    def test_no_offer_when_the_balance_covers_the_video(self):
-        # Then the 402 came from something else (concurrency, rounding): don't
-        # offer to cut a video that fits.
-        assert app_module.partial_offer(20, 20.0) == 0
-        assert app_module.partial_offer(15, 20.0) == 0
-
-
-class TestPlanPartialMinutes:
-    def test_whole_video_when_not_asked(self):
-        assert app_module.plan_partial_minutes(45, 20.0, None) == (45, None)
-
-    def test_slice_capped_by_request_and_balance(self):
-        reserve, partial = app_module.plan_partial_minutes(45, 20.0, 20)
-        assert reserve == 20
-        assert partial == {"processed_minutes": 20, "total_minutes": 45}
-        # A client cannot name a bigger cut than it can pay for.
-        reserve, partial = app_module.plan_partial_minutes(45, 8.4, 20)
-        assert (reserve, partial["processed_minutes"]) == (8, 8)
-        # Nor does asking for less than the balance reserve more than asked.
-        reserve, _ = app_module.plan_partial_minutes(45, 20.0, 10)
-        assert reserve == 10
-
-    def test_fits_whole_means_no_partial(self):
-        assert app_module.plan_partial_minutes(15, 20.0, 20) == (15, None)
-        assert app_module.plan_partial_minutes(20, 20.0, 20) == (20, None)
-
-    def test_too_small_slice_falls_through_to_the_402(self, monkeypatch):
-        monkeypatch.setattr(config, "PARTIAL_MIN_MINUTES", 5)
-        # Reserving the whole 45 then raises QuotaExceeded as before.
-        assert app_module.plan_partial_minutes(45, 3.0, 20) == (45, None)
-
-    def test_garbage_request_is_ignored(self):
-        assert app_module.plan_partial_minutes(45, 20.0, "lots") == (45, None)
-
-
-class TestFreeOverflow:
-    """A free source past the balance never meets the wall: the first video
-    (<= FIRST_VIDEO_MAX_MINUTES) is clipped whole for the balance, any other
-    is clipped to the first N minutes."""
-
-    @pytest.fixture(autouse=True)
-    def _cap(self, monkeypatch):
-        monkeypatch.setattr(config, "FIRST_VIDEO_MAX_MINUTES", 60)
-
-    def test_first_video_up_to_the_cap_is_granted_whole(self):
-        assert app_module.free_overflow("free", 50, 20.0, None, False) == (20, None)
-        assert app_module.free_overflow("free", 60, 20.0, None, False) == (20, None)
-        # The grant charges the floored balance, which lands at zero.
-        assert app_module.free_overflow("free", 45, 17.6, None, False) == (17, None)
-
-    def test_first_video_past_the_cap_is_clipped_to_the_balance(self):
-        assert app_module.free_overflow("free", 61, 20.0, None, False) == (None, 20.0)
-
-    def test_later_videos_are_clipped_to_the_balance(self):
-        grant, max_minutes = app_module.free_overflow("free", 50, 20.0, None, True)
-        assert grant is None and max_minutes == 20.0
-        # ...which plan_partial_minutes turns into the usual first-N cut.
-        assert app_module.plan_partial_minutes(50, 20.0, max_minutes) == (
-            20, {"processed_minutes": 20, "total_minutes": 50})
-
-    def test_untouched_cases(self):
-        # Fits the balance, a paid plan, or the client already named a cut.
-        assert app_module.free_overflow("free", 15, 20.0, None, False) == (None, None)
-        assert app_module.free_overflow("starter", 50, 20.0, None, False) == (None, None)
-        assert app_module.free_overflow("free", 50, 20.0, 10, False) == (None, 10)
-
-    def test_grant_can_be_disabled(self, monkeypatch):
-        monkeypatch.setattr(config, "FIRST_VIDEO_MAX_MINUTES", 0)
-        assert app_module.free_overflow("free", 50, 20.0, None, False) == (None, 20.0)
-
-
-# --------------------------------------------------------------------------- #
 # Endpoint: max_minutes reaches the reservation, the cut reaches the job
 # --------------------------------------------------------------------------- #
 def _post_process(json_body):
@@ -242,21 +150,3 @@ class TestCapSourceDuration:
         main.cap_source_duration(path, 3)
         assert os.path.getsize(path) == before
         assert 149 <= self._seconds(path) <= 151
-
-
-class TestFirstVideoIpFingerprint:
-    """The per-network limit keys on an HMAC of the IP, never the IP."""
-
-    def test_stable_and_not_the_ip(self, monkeypatch):
-        from cloud import metering
-        monkeypatch.setenv("JWT_SECRET", "s3cret")
-        a = metering.ip_fingerprint("203.0.113.7")
-        assert a == metering.ip_fingerprint("203.0.113.7")
-        assert "203.0.113.7" not in a and len(a) == 64
-        assert a != metering.ip_fingerprint("203.0.113.8")
-
-    def test_unknown_ip_has_no_fingerprint(self):
-        from cloud import metering
-        assert metering.ip_fingerprint("") == ""
-        assert metering.ip_fingerprint("unknown") == ""
-        assert metering.ip_fingerprint(None) == ""

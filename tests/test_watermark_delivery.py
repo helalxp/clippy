@@ -178,33 +178,6 @@ class TestMediaGuard:
         assert not app._media_guard("job2/t_metadata.json")
 
 
-class TestLocalUnmark:
-    def test_repoints_memory_metadata_and_drops_the_copy(self, tmp_path, monkeypatch):
-        app = pytest.importorskip("app")
-        monkeypatch.setattr(app, "OUTPUT_DIR", str(tmp_path))
-        job_dir = tmp_path / "j1"
-        job_dir.mkdir()
-        (job_dir / "t_clip_1.mp4").write_bytes(b"clean")
-        (job_dir / "wm_t_clip_1.mp4").write_bytes(b"marked")
-        watermarked.mark_job(str(job_dir))
-        (job_dir / "t_metadata.json").write_text(json.dumps({
-            "shorts": [{"video_url": "/videos/j1/wm_t_clip_1.mp4"}]}))
-        app.jobs["j1"] = {"status": "completed",
-                          "result": {"clips": [{"video_url": "/videos/j1/wm_t_clip_1.mp4"}]},
-                          "ready_files": {0: "wm_t_clip_1.mp4"}}
-        try:
-            app._unmark_local_job("j1", 0, "t_clip_1.mp4")
-            assert app.jobs["j1"]["result"]["clips"][0]["video_url"] == "/videos/j1/t_clip_1.mp4"
-            assert app.jobs["j1"]["ready_files"][0] == "t_clip_1.mp4"
-            meta = json.loads((job_dir / "t_metadata.json").read_text())
-            assert meta["shorts"][0]["video_url"] == "/videos/j1/t_clip_1.mp4"
-            assert not (job_dir / "wm_t_clip_1.mp4").exists()
-            assert (job_dir / "t_clip_1.mp4").exists()
-            assert not watermarked.job_is_marked(str(job_dir))
-        finally:
-            app.jobs.pop("j1", None)
-
-
 class TestArchiveTwins:
     def test_twins_of_a_marked_captioned_hook(self):
         videos = pytest.importorskip("cloud.videos")

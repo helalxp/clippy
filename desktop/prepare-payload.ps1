@@ -9,7 +9,7 @@ $renderDir = Join-Path $repoRoot "render-service"
 $remotionDir = Join-Path $repoRoot "remotion"
 $bgutilVersion = "1.3.2"
 $bgutilCommit = "7511309af023b09788dc8f2efc96cc3671291e6c"
-$bgutilSource = Join-Path $env:TEMP "clippy-bgutil-provider-$bgutilVersion"
+$bgutilSource = Join-Path $env:TEMP "clippy-bgutil-provider-$bgutilVersion-$([guid]::NewGuid().ToString('N'))"
 
 function Invoke-Checked([string]$File, [string[]]$Arguments, [string]$WorkingDirectory) {
     Push-Location $WorkingDirectory
@@ -55,7 +55,6 @@ New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 # Build the same bgutil script provider used by the Docker image. The Python
 # plugin is installed into the managed runtime from requirements.txt; this
 # Node script and its production dependencies are shipped beside the app.
-if (Test-Path $bgutilSource) { Remove-Item $bgutilSource -Recurse -Force }
 Write-Host "Preparing pinned bgutil YouTube proof-of-origin token provider $bgutilVersion..."
 & git clone --depth 1 --branch $bgutilVersion https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git $bgutilSource
 if ($LASTEXITCODE -ne 0) { throw "Could not clone bgutil provider $bgutilVersion." }
@@ -128,13 +127,21 @@ if ($compiledBgutilMain -notmatch '127\.0\.0\.1' -or
     $compiledBgutilMain -match '0\.0\.0\.0|host:\s*"::"') {
     throw "Compiled bgutil server is not restricted to the loopback interface."
 }
-Remove-Item $bgutilSource -Recurse -Force
+try {
+    Remove-Item -LiteralPath $bgutilSource -Recurse -Force -ErrorAction Stop
+} catch {
+    Write-Warning "Could not remove temporary bgutil checkout at ${bgutilSource}: $_"
+}
 
-# Include all top-level Python modules and the Community Highlights package.
-# app.py imports both at backend startup; omitting a package breaks first run.
-Get-ChildItem $repoRoot -File -Filter "*.py" | Copy-Item -Destination $stageRoot
+# Exclude deferred agent and thumbnail modules from the managed desktop payload.
+$deferredPythonModules = @('mcp_server.py', 'mcp_stdio.py', 'mcp_ui.py', 'thumbnail.py')
+Get-ChildItem $repoRoot -File -Filter "*.py" |
+    Where-Object { $_.Name -notin $deferredPythonModules } |
+    Copy-Item -Destination $stageRoot
 Copy-Item (Join-Path $repoRoot "requirements.txt") -Destination $stageRoot
 Copy-Item (Join-Path $repoRoot "VERSION") -Destination $stageRoot
+Copy-Item (Join-Path $repoRoot "LICENSE") -Destination $stageRoot
+Copy-Item (Join-Path $repoRoot "NOTICE") -Destination $stageRoot
 
 # Native-app OAuth values are public application configuration. Google's generated
 # Desktop-app client_secret is not confidential and must not be used as proof of
@@ -221,8 +228,11 @@ $requiredPayloadFiles = @(
     "community_highlights\state_store.py",
     "community-highlights-oauth.json",
     "local_library.py",
+    "guarded_static.py",
     "requirements.txt",
     "VERSION",
+    "LICENSE",
+    "NOTICE",
     "setup-runtime.ps1",
     "runtime-archive.ps1",
     "runtime-health.ps1",
