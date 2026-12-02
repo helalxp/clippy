@@ -153,10 +153,11 @@ The source-level audit is sufficiently complete to begin Phase 2 on this fresh b
 - Removed the legacy S3 clips gallery reader (`list_all_clips`, its presigned-URL helper and cache) and the commented-out `/api/gallery/clips` route. Repository-wide references showed no active callers; the only route reference was commented code.
 - Preserved the S3 helpers still called by the deferred SaaS Shorts/UGC routes. They are not considered dead until those routes and frontend callers are isolated in the deferred-feature phase.
 - Made desktop billing mode explicitly local in both the Tauri supervisor environment and Python startup, before imported modules can load a stale `.env` value.
+- Removed AWS/S3/R2, database, Stripe, managed-key and legacy cloud-OAuth variables from every supervisor-launched desktop child process. The denylist intentionally leaves local BYOK variables (such as `GEMINI_API_KEY`) available to preserved desktop workflows; a Rust regression test enforces both boundaries.
 - Made the shared S3 client factory return no client in managed desktop mode, even if ambient AWS credentials are present. This protects remaining deferred UGC paths from reaching S3 in the desktop runtime.
 - Removed the S3 module's duplicate `.env` loading side effect; the application owns environment loading, and the desktop billing override is established before application imports.
 - Added focused AST and behavior-contract tests for removal of the implicit archive, the now-dead helper chain, desktop billing precedence and the desktop S3 guard.
 
-**Not yet validated:** These changes were committed through the GitHub connector. The focused Python test file has not been executed in a local runtime in this session. Run it in CI or the normal development environment before treating Phase 2 as complete.
+**Not yet validated:** These changes were committed through the GitHub connector. The focused Python test file and new Rust supervisor test have not been executed in a local runtime in this session. Run them in CI or the normal development environment before treating Phase 2 as complete.
 
 **Retained deliberately:** `s3_uploader.py` remains for now because active SaaS Shorts/UGC routes still call its actor and video gallery functions. Removing that module before isolating the deferred feature would break those routes and obscure the true dependency boundary.
