@@ -54,3 +54,7 @@ The dashboard provider now reads only local runtime configuration, fixes billing
 ## Hosted startup retirement
 
 Hosted billing can no longer be enabled by `BILLING_ENABLED` in desktop or standalone startup. Removed cloud startup imports, cloud lifespan initialization and managed provider-key resolution; local job recovery, Library startup and Gemini header/environment precedence remain tested. Backend suite: 1,481 passed, 32 skipped, one warning; MCP stdio excluded. Focused startup, Library and security checks also passed. The `cloud/` source and many unreachable billing branches and dashboard billing components still remain and must be removed; this is not complete hosted-code removal. No current installer acceptance was performed.
+
+## Hosted quota implementation removal
+
+Removed the retired cloud quota offer, metering, rate limiter and upsell-email implementations, and their cloud-only unit tests. Existing request/edit call contracts currently return the local queue and no reservation; they remain transitional helpers until their callers and other billing branches are removed. Local source-cut and recovery tests were retained. Backend suite: 1,466 passed, 32 skipped, one warning; MCP stdio excluded. Test count decreased because hosted quota-only tests were removed. Cloud source and other hosted branches still remain; installer validation is outstanding.
