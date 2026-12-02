@@ -210,7 +210,7 @@ export default function LocalModelSettings() {
           <span className="badge-ok ml-auto">One-time setup</span>
         </div>
         <p className="text-xs text-muted leading-relaxed mt-2">
-          Clippy installs its required runtimes and libraries during first-run setup.
+          Omniclips installs its required runtimes and libraries during first-run setup.
           They stay installed across normal launches and are not downloaded again unless
           an update or repair requires it. You do not need to manage Python, Node.js,
           FFmpeg, or GPU libraries yourself.
@@ -223,7 +223,7 @@ export default function LocalModelSettings() {
           <div>
             <h3 className="text-sm font-medium text-ink">Whisper speech recognition</h3>
             <p className="text-xs text-muted leading-relaxed mt-1">
-              Choose a model to download, use one already stored by Clippy, or register
+              Choose a model to download, use one already stored by Omniclips, or register
               a compatible faster-whisper model folder. Your saved choice is remembered.
             </p>
           </div>
@@ -247,7 +247,7 @@ export default function LocalModelSettings() {
               ? 'The selected model files are present and structurally valid.'
               : selectedModel?.selected
                 ? 'This choice is saved, but its model files are not installed yet.'
-                : 'No explicit choice has been saved. Clippy uses Small as its default.'}
+                : 'No explicit choice has been saved. Omniclips uses Small as its default.'}
           </p>
           {selectedModel?.source === 'local' && (
             <p className="text-[11px] text-muted break-all pt-1 border-t border-rule">{selectedModel.model_path}</p>
@@ -417,7 +417,7 @@ export default function LocalModelSettings() {
       <div className="text-[11px] text-muted flex items-start gap-2 border-t border-rule pt-3">
         <RefreshCw size={13} className="mt-0.5 shrink-0" />
         <span>
-          Models stay separate from Clippy's application files and survive normal application updates.
+          Models stay separate from Omniclips' application files and survive normal application updates.
           {data?.model_storage ? <> Storage: <span className="break-all">{data.model_storage}</span></> : null}
         </span>
       </div>

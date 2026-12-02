@@ -69,7 +69,7 @@ export default function ReferenceTemplateLibrary() {
         <div>
           <p className="eyebrow text-brass mb-2">WORKSPACE · REFERENCE STYLES</p>
           <h1 className="font-display text-3xl text-ink">Templates</h1>
-          <p className="text-muted mt-2 max-w-2xl">Add a finished reference once. Clippy saves its source video, preview, and deterministic edit-rhythm analysis as a reusable local style record.</p>
+          <p className="text-muted mt-2 max-w-2xl">Add a finished reference once. Omniclips saves its source video, preview, and deterministic edit-rhythm analysis as a reusable local style record.</p>
         </div>
         <button onClick={load} disabled={loading} className="btn-ghost px-4 py-2 text-sm"><RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> Refresh</button>
       </div>

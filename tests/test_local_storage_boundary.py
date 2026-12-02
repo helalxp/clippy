@@ -1,12 +1,50 @@
 """Regression contracts for the local-only desktop storage boundary."""
 
 import ast
+import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("desktop", [True, False])
+def test_backend_startup_respects_desktop_dotenv_boundary(tmp_path, desktop):
+    shutil.copy2(ROOT / "app.py", tmp_path / "app.py")
+    (tmp_path / ".env").write_text("AWS_ACCESS_KEY_ID=stale-hosted-key\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.pop("AWS_ACCESS_KEY_ID", None)
+    env.update({
+        "CLIPPY_DESKTOP_MODE": "1" if desktop else "0",
+        "BILLING_ENABLED": "1" if desktop else "0",
+        "GEMINI_API_KEY": "local-key",
+        "PYTHONPATH": str(ROOT),
+        "OUTPUT_DIR": str(tmp_path / "output"),
+        "UPLOAD_DIR": str(tmp_path / "uploads"),
+        "CLIPPY_DATA_DIR": str(tmp_path / "data"),
+        "CLIPPY_LIBRARY_DIR": str(tmp_path / "library"),
+    })
+    probe = (
+        "import json, os, app; "
+        "print('BOUNDARY_RESULT=' + json.dumps({"
+        "'aws': os.environ.get('AWS_ACCESS_KEY_ID'), "
+        "'billing': app.BILLING_ENABLED, "
+        "'mcp': '/mcp' in app.app.openapi()['paths'], "
+        "'gemini': os.environ.get('GEMINI_API_KEY')}))"
+    )
+    result = subprocess.run([sys.executable, "-c", probe], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=90, check=True)
+    line = next(line for line in result.stdout.splitlines() if line.startswith("BOUNDARY_RESULT="))
+    values = json.loads(line.partition("=")[2])
+    assert values == {"aws": None if desktop else "stale-hosted-key", "billing": False,
+                      "mcp": not desktop,
+                      "gemini": "local-key"}
 
 
 def _module_tree(path):
@@ -83,33 +121,9 @@ def test_local_generation_has_no_implicit_s3_archive():
     assert "upload_job_artifacts" not in imported
 
 
-def test_orphaned_s3_job_archive_helpers_are_removed():
-    s3_tree = _module_tree("s3_uploader.py")
-    defined = {
-        node.name
-        for node in s3_tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+def test_retired_ugc_and_gallery_routes_are_not_registered():
+    import app
 
-    assert "upload_job_artifacts" not in defined
-    assert "upload_file_to_s3" not in defined
-    assert "list_all_clips" not in defined
-    assert "generate_presigned_url" not in defined
-    assert not any(
-        isinstance(node, ast.ImportFrom) and node.module == "dotenv"
-        for node in ast.walk(s3_tree)
-    )
-
-
-def test_desktop_mode_disables_s3_even_with_ambient_credentials(monkeypatch):
-    import s3_uploader
-
-    monkeypatch.setenv("CLIPPY_DESKTOP_MODE", "1")
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ambient-access-key")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "ambient-secret-key")
-
-    def unexpected_client(*args, **kwargs):
-        pytest.fail("Desktop mode must not initialize an S3 client")
-
-    monkeypatch.setattr(s3_uploader.boto3, "client", unexpected_client)
-    assert s3_uploader.get_s3_client() is None
+    paths = app.app.openapi()["paths"]
+    assert not any(path.startswith("/api/saasshorts/") for path in paths)
+    assert "/video/{video_id}" not in paths

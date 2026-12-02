@@ -40,7 +40,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 from pydantic import BaseModel
-from s3_uploader import upload_actor_to_s3, list_actor_gallery, upload_video_to_gallery, list_video_gallery
 import recut
 import layout_ranges
 import watermarked
@@ -1652,12 +1651,13 @@ def _resume_interrupted_jobs() -> set:
         # Rebuild env from scratch — the manifest holds no secrets. Managed
         # (cloud) jobs get the server key; self-host falls back to its env key.
         env = child_env()
-        try:
-            from cloud import proxy_ledger as _pl
-            if BILLING_ENABLED and _pl.budget_exceeded_sync():
-                env.pop("PROXY_URL", None)  # daily paid-proxy budget hit
-        except Exception:
-            pass
+        if BILLING_ENABLED:
+            try:
+                from cloud import proxy_ledger as _pl
+                if _pl.budget_exceeded_sync():
+                    env.pop("PROXY_URL", None)  # daily paid-proxy budget hit
+            except Exception:
+                pass
         if BILLING_ENABLED and user_id is not None:
             try:
                 env["GEMINI_API_KEY"] = managed_keys.gemini_key()
@@ -1932,6 +1932,29 @@ def _dir_size(path: str) -> int:
 # first). A manifest pins its dir for at most this long, so one nobody will
 # ever resume cannot keep a directory on disk forever.
 ACTIVE_JOB_MAX_SECONDS = int(os.environ.get("ACTIVE_JOB_MAX_SECONDS", str(24 * 3600)))
+_UNARCHIVED_JOB_MARKER = ".library-archive-pending"
+
+
+def _job_has_unarchived_output(job_id) -> bool:
+    """Keep local workspaces until their Library archive has been saved."""
+    return os.path.isfile(os.path.join(OUTPUT_DIR, job_id, _UNARCHIVED_JOB_MARKER))
+
+
+def _release_archive_protection(output_dir):
+    try:
+        os.remove(os.path.join(output_dir, _UNARCHIVED_JOB_MARKER))
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"⚠️ Could not release workspace protection: {error}")
+
+
+def _archive_local_job(job_id, output_dir, job, result):
+    archived = local_library.archive_job(job_id, output_dir, job, result)
+    source = archived.get("source_video") or {}
+    if not source.get("retention_requested") or source.get("retained"):
+        _release_archive_protection(output_dir)
+    return archived
 
 
 def _job_is_active(job_id, now=None) -> bool:
@@ -1968,7 +1991,7 @@ def _sweep_expired_job_dirs(now):
             expired = now - os.path.getmtime(job_path) > JOB_RETENTION_SECONDS
         except OSError:
             continue
-        if not expired or _job_is_active(job_id, now):
+        if not expired or _job_is_active(job_id, now) or _job_has_unarchived_output(job_id):
             continue
         print(f"🧹 Purging old job: {job_id}")
         shutil.rmtree(job_path, ignore_errors=True)
@@ -1982,7 +2005,8 @@ def _sweep_expired_uploads(now):
         file_path = os.path.join(UPLOAD_DIR, filename)
         try:
             if (now - os.path.getmtime(file_path) > JOB_RETENTION_SECONDS
-                    and not _job_is_active(_upload_job_id(filename), now)):
+                    and not _job_is_active(_upload_job_id(filename), now)
+                    and not _job_has_unarchived_output(_upload_job_id(filename))):
                 os.remove(file_path)
         except Exception:
             pass
@@ -2003,7 +2027,8 @@ def _enforce_uploads_size_cap():
     files = []
     for name in os.listdir(UPLOAD_DIR):
         p = os.path.join(UPLOAD_DIR, name)
-        if os.path.isfile(p) and not _job_is_active(_upload_job_id(name)):
+        if (os.path.isfile(p) and not _job_is_active(_upload_job_id(name))
+                and not _job_has_unarchived_output(_upload_job_id(name))):
             try:
                 files.append((os.path.getmtime(p), p, os.path.getsize(p)))
             except OSError:
@@ -2035,7 +2060,7 @@ def _enforce_output_size_cap():
         if job_id == thumbs:
             continue
         p = os.path.join(OUTPUT_DIR, job_id)
-        if os.path.isdir(p) and not _job_is_active(job_id):
+        if os.path.isdir(p) and not _job_is_active(job_id) and not _job_has_unarchived_output(job_id):
             try:
                 candidates.append((os.path.getmtime(p), p, job_id))
             except OSError:
@@ -2064,6 +2089,8 @@ def _sweep_retained_sources(now=None):
     now = time.time() if now is None else now
     for job_id in os.listdir(OUTPUT_DIR):
         if job_id == os.path.basename(THUMBNAILS_DIR):
+            continue
+        if _job_is_active(job_id, now) or _job_has_unarchived_output(job_id):
             continue
         try:
             metas = glob.glob(os.path.join(OUTPUT_DIR, job_id, "*_metadata.json"))
@@ -2107,20 +2134,6 @@ async def cleanup_jobs():
             # on demand, so this only costs a re-download.
             _enforce_output_size_cap()
             _enforce_uploads_size_cap()
-
-            # Cleanup SaaSShorts jobs from memory
-            try:
-                saas_expired = [
-                    jid for jid, jdata in list(saas_jobs.items())
-                    if jdata.get("status") in ("completed", "failed")
-                    and jdata.get("output_dir")
-                    and os.path.isdir(jdata["output_dir"])
-                    and now - os.path.getmtime(jdata["output_dir"]) > JOB_RETENTION_SECONDS
-                ]
-                for jid in saas_expired:
-                    del saas_jobs[jid]
-            except NameError:
-                pass
 
             # Agent upload slots: expire with their file (the file sweep below
             # removes it; a slot whose file is gone or too old is dropped).
@@ -2569,46 +2582,6 @@ async def _record_job_alert(job_id):
         await _alerts.record_job_outcome(ok, err)
     except Exception as e:
         print(f"⚠️  Alert recording error for {job_id}: {e}")
-    await _track_job_outcome(job, ok, err)
-
-
-async def _track_job_outcome(job, ok, err):
-    """Report the job to OpenPanel, with the user's job index.
-
-    The index is what makes the retention question answerable: on 26-jul-2026,
-    491 of 564 users who ever processed a video did it exactly once. Counting
-    distinct users at index 1 versus index >= 2 measures whether the clip
-    quality work moved that, which nothing in the stack could do before.
-
-    Client-side analytics cannot cover this: a render finishes minutes later,
-    often after the tab is closed, and ad-blockers eat a share of the rest.
-    """
-    try:
-        from cloud import analytics as _an
-        from sqlalchemy import text as _sa_text
-        from cloud import database as _db
-        user_id = job.get('user_id')
-        job_index = None
-        try:
-            async with _db.session() as s:
-                job_index = (await s.execute(_sa_text(
-                    "select count(*) from usage_ledger "
-                    "where user_id = :uid and job_type = 'process'"),
-                    {"uid": user_id})).scalar()
-        except Exception:
-            pass  # an index we cannot read is not worth failing a job over
-        clips = len(((job.get('result') or {}).get('clips')) or [])
-        _an.track(
-            "ClipsDelivered" if ok else "JobFailed",
-            user_id=user_id,
-            job_index=job_index,
-            clips=clips if ok else None,
-            plan=job.get('user_plan'),
-            source="url" if _job_source_url(job) else "upload",
-            reason=(_alerts._classify_failure(err) if not ok and err else None),
-        )
-    except Exception as e:
-        print(f"⚠️  Analytics error: {e}")
 
 
 # --- Job completion webhooks --------------------------------------------------
@@ -2750,11 +2723,9 @@ def _purge_local_jobs_for_user(user_id) -> int:
     own disk, which would otherwise sit around until the one-hour cleanup sweep
     — and thumbnails not even then, because that sweep skips their directory.
 
-    Three stores, because each records ownership differently:
+    Two stores, because each records ownership differently:
       - clip jobs: the ``.owner`` file every managed job writes, so jobs
         recovered from disk after a restart (no in-memory record) count too;
-      - SaaSShorts jobs (``output/saas_<id>``): ``saas_jobs`` only, no marker
-        file, so a restart loses the link and those age out on the sweep;
       - thumbnail sessions (``output/thumbnails/<id>`` plus the source video in
         ``uploads/``): likewise in-memory only.
 
@@ -2790,15 +2761,6 @@ def _purge_local_jobs_for_user(user_id) -> int:
                 os.remove(path)
             except OSError:
                 pass
-        removed += 1
-
-    for jid, job in list(saas_jobs.items()):
-        if not _owned_by(job, uid):
-            continue
-        out = job.get('output_dir')
-        if out:
-            _rm_under(OUTPUT_DIR, os.path.basename(out))
-        saas_jobs.pop(jid, None)
         removed += 1
 
     for sid, sess in list(thumbnail_sessions.items()):
@@ -2877,15 +2839,10 @@ app.include_router(community_highlights_router)
 if BILLING_ENABLED:
     cloud.setup_sync(app)
 
-# MCP server (/mcp): the pipeline as agent-callable tools. Works in both modes —
-# cloud requires an osk_ API key, self-host keeps BYOK (see mcp_server.py).
-import mcp_server as _mcp_server
-app.include_router(_mcp_server.router)
-
-# Free public tools behind the /tools SEO pages: YouTube transcript (existing
-# captions only, never the GPU) and the title/description/tag generator.
-import free_tools as _free_tools
-app.include_router(_free_tools.router)
+# Agent integration is deferred for the managed desktop prototype.
+if not _DESKTOP_MODE:
+    import mcp_server as _mcp_server
+    app.include_router(_mcp_server.router)
 
 # Desktop mode is a loopback service, not a public web API. A per-launch
 # secret is injected by the native supervisor and required on every request
@@ -3084,16 +3041,12 @@ app.add_middleware(
     expose_headers=["Content-Length", "Content-Range", "Accept-Ranges"],
 )
 
-# Mount static files for serving videos. A miss under /videos/<job_id>/ first
-# tries to bring the job back from R2 (see restoring_static.py): the players
-# of a reopened project used to 404 while the transcript requests were still
-# restoring it. Late-bound lambda: the restorer is defined further down.
-from restoring_static import RestoringStaticFiles
+# Serve only explicitly allowed local media files.
+from guarded_static import GuardedStaticFiles
 import media_auth
-app.mount("/videos", RestoringStaticFiles(
+app.mount("/videos", GuardedStaticFiles(
     directory=OUTPUT_DIR,
-    guard=_media_guard,
-    restorer=lambda job_id: _restore_for_public_path(job_id)), name="videos")
+    guard=_media_guard), name="videos")
 
 # Mount static files for serving thumbnails
 THUMBNAILS_DIR = os.path.join(OUTPUT_DIR, "thumbnails")
@@ -3165,7 +3118,7 @@ class _TimedLog(list):
 
 
 def _visible_logs_timed(logs):
-    """(lines, times) to surface to the client; see _visible_logs."""
+    """Return the log lines and timestamps visible to the client."""
     times = getattr(logs, "times", None)
     if times is not None and len(times) != len(logs):
         times = None
@@ -3174,24 +3127,6 @@ def _visible_logs_timed(logs):
     from log_view import friendly_logs_timed
     pairs = friendly_logs_timed(logs, times)
     return [p[0] for p in pairs], ([p[1] for p in pairs] if times is not None else None)
-
-
-def _visible_logs(logs):
-    """Logs to surface to the client.
-
-    Self-host (BILLING off) shows the full pipeline output so people running
-    their own instance can debug. Cloud shows a curated whitelist view
-    (log_view.friendly_logs): plain progress for normal users — transcription
-    percentage, clip counters — with no file paths, model names or pipeline
-    internals.
-
-    DEBUG_LOGS=true forces the full output even under billing — for local dev
-    where you run in paid mode but still want the raw logs.
-    """
-    if not BILLING_ENABLED or DEBUG_LOGS:
-        return logs
-    from log_view import friendly_logs
-    return friendly_logs(logs)
 
 
 def enqueue_output(out, job_id):
@@ -3226,13 +3161,14 @@ def enqueue_output(out, job_id):
                 if decoded_line.startswith("PROXY_ROUTE="):
                     # Which download attempt won and why the free ones failed;
                     # persisted at job end (cloud/proxy_ledger). Not shown to clients.
-                    try:
-                        from cloud import proxy_ledger as _pl
-                        route = _pl.parse_route_line(decoded_line)
-                        if route is not None and job_id in jobs:
-                            jobs[job_id]['proxy_route'] = route
-                    except Exception:
-                        pass
+                    if BILLING_ENABLED:
+                        try:
+                            from cloud import proxy_ledger as _pl
+                            route = _pl.parse_route_line(decoded_line)
+                            if route is not None and job_id in jobs:
+                                jobs[job_id]['proxy_route'] = route
+                        except Exception:
+                            pass
                     continue
                 print(f"📝 [Job Output] {decoded_line}")
                 if job_id in jobs:
@@ -3272,6 +3208,13 @@ async def run_job(job_id, job_data):
     print(f"🎬 [run_job] Executing command for {job_id}: {' '.join(cmd)}")
     
     try:
+        if not BILLING_ENABLED:
+            # Establish protection before the renderer can create any clips.
+            # If this fails, do not start work whose output could be swept.
+            marker = os.path.join(output_dir, _UNARCHIVED_JOB_MARKER)
+            if not os.path.isfile(marker):
+                with open(marker, 'x'):
+                    pass
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -3390,15 +3333,19 @@ async def run_job(job_id, job_data):
             # default and must never move/delete the user's original input.
             if not BILLING_ENABLED and jobs[job_id].get('status') != 'failed':
                 try:
-                    archived = local_library.archive_job(
+                    archived = _archive_local_job(
                         job_id, output_dir, job_data, jobs[job_id].get('result'),
                     )
                     jobs[job_id]['logs'].append(
                         f"📚 Saved {archived['clip_count']} clips to the local Library.")
+                    source = archived.get("source_video") or {}
+                    if source.get("retention_requested") and not source.get("retained"):
+                        jobs[job_id]['logs'].append(
+                            "⚠️ The requested source could not be saved to the Library. The job workspace and upload have been kept for retry.")
                 except Exception as archive_error:
                     print(f"⚠️ Local Library archive failed for {job_id}: {archive_error}")
                     jobs[job_id]['logs'].append(
-                        "⚠️ Clips were generated, but saving them to the Library failed. Keep this session open and check the logs.")
+                        "⚠️ Clips were generated, but saving them to the Library failed. The job workspace has been kept on disk.")
                     try:
                         local_library.update_project_status(job_id, "archive_failed")
                     except Exception:
@@ -4480,8 +4427,6 @@ async def process_endpoint(
         'webhook_url': webhook_url,
         'webhook_secret': webhook_secret,
         'base_url': api_base,
-        # Read by the ClipsDelivered/JobFailed analytics event (plan).
-        'user_plan': user_plan,
         # API callers poll or get the webhook; the clips-ready email is for
         # people who left the dashboard tab.
         'via_api_key': request_uses_api_key(request),
@@ -4881,9 +4826,10 @@ async def local_library_projects():
             output_dir = job.get("output_dir") or os.path.join(OUTPUT_DIR, job_id)
             if os.path.isdir(output_dir) and (
                 not existing_project
+                or _job_has_unarchived_output(job_id)
                 or local_library.needs_sync(job_id, output_dir, job, job.get("result"))
             ):
-                local_library.archive_job(job_id, output_dir, job, job.get("result"))
+                _archive_local_job(job_id, output_dir, job, job.get("result"))
         except (ValueError, OSError, FileNotFoundError) as error:
             print(f"⚠️ Could not import existing job {job_id} into Library: {error}")
     return {
@@ -4912,9 +4858,10 @@ async def sync_local_library_project(project_id: str):
         except (ValueError, FileNotFoundError):
             raise HTTPException(status_code=404, detail="Project files have expired and no Library archive exists.")
     try:
-        if not local_library.needs_sync(project_id, output_dir, job, job.get("result")):
+        if (not _job_has_unarchived_output(project_id)
+                and not local_library.needs_sync(project_id, output_dir, job, job.get("result"))):
             return local_library.get_project(project_id)
-        return local_library.archive_job(project_id, output_dir, job, job.get("result"))
+        return _archive_local_job(project_id, output_dir, job, job.get("result"))
     except (OSError, ValueError, FileNotFoundError) as error:
         print(f"⚠️ Local Library sync failed for {project_id}: {error}")
         raise HTTPException(status_code=500, detail="Could not synchronize this project to the Library.")
@@ -5064,7 +5011,6 @@ async def delete_local_library_project(project_id: str):
 @app.get("/api/jobs/{job_id}/download-all")
 async def download_all_clips(job_id: str, request: Request):
     """Bundle every expected current clip into a uniquely staged ZIP."""
-    await _ensure_job_files(job_id, request)
     if job_id in jobs:
         await _assert_job_owner(request, jobs[job_id])
 
@@ -5117,189 +5063,6 @@ async def download_all_clips(job_id: str, request: Request):
     )
 
 
-# --- Project restore (paid mode) --------------------------------------------
-# Re-hydrates an archived project from R2 back into output/{job_id}/ so every
-# edit endpoint works on it again. Restored files land with a fresh mtime, so
-# the retention clock restarts; re-restoring after a purge is cheap.
-_restore_locks: Dict[str, asyncio.Lock] = {}
-# Job ids are uuid4 strings; anything else under /videos is not a job dir
-# (thumbnails, stray probes) and must not reach the database.
-_JOB_ID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
-
-
-@app.post("/api/projects/{job_id}/restore")
-async def restore_project(job_id: str, request: Request):
-    if not BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Not found")
-    from sqlalchemy import select
-    from cloud.auth import get_current_user_required
-    from cloud.models import Project
-    from cloud import database as cloud_db, storage as cloud_storage
-
-    user = await get_current_user_required(request)
-    async with cloud_db.session() as s:
-        proj = (await s.execute(
-            select(Project).where(Project.job_id == job_id)
-        )).scalar_one_or_none()
-    if proj is None or str(proj.user_id) != str(user.id):
-        raise HTTPException(status_code=404, detail="Project not found")
-
-    await _restore_job_files(job_id, proj, str(user.id))
-    return {
-        "job_id": job_id,
-        "status": "completed",
-        "result": jobs[job_id]['result'],
-        "project_state": proj.state,
-        "title": proj.title,
-    }
-
-
-async def _restore_job_files(job_id: str, proj, user_id: str) -> bool:
-    """Bring a project's working files back from R2 and register the job.
-
-    The ownership check is the caller's job: ``restore_project`` (the
-    endpoint) verifies the session, ``_restore_for_public_path`` serves files
-    that are public by job id anyway. Returns True when files were actually
-    pulled, False on the idempotent fast path (everything already on disk).
-    """
-    from cloud import storage as cloud_storage
-
-    pulled = False
-    # Per-job lock: a double click must not download the project twice.
-    lock = _restore_locks.setdefault(job_id, asyncio.Lock())
-    async with lock:
-        job_dir = os.path.join(OUTPUT_DIR, job_id)
-
-        # Idempotent fast path: everything the project needs is already on disk.
-        needed = {os.path.basename(proj.metadata_r2_key)}
-        for c in (proj.state or {}).get("clips", []):
-            for k in ("original_file", "server_file"):
-                if c.get(k):
-                    needed.add(c[k])
-        if os.path.isdir(job_dir) and all(
-            os.path.exists(os.path.join(job_dir, f)) for f in needed
-        ):
-            os.utime(job_dir, None)  # restart the retention clock
-        else:
-            prefix = cloud_storage.job_key(user_id, job_id, "")
-            keys = await asyncio.to_thread(cloud_storage.list_keys, prefix)
-            if not keys:
-                raise HTTPException(status_code=502,
-                                    detail="Project files are no longer available")
-            # Download into a temp dir first so a partial failure never leaves a
-            # half-restored job dir that the fast path would mistake for complete.
-            tmp_dir = job_dir + ".restoring"
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            os.makedirs(tmp_dir, exist_ok=True)
-            sem = asyncio.Semaphore(3)
-
-            async def _download(key):
-                fname = os.path.basename(key)
-                if not fname:
-                    return
-                async with sem:
-                    await asyncio.to_thread(
-                        cloud_storage.download_file, key, os.path.join(tmp_dir, fname))
-
-            try:
-                await asyncio.gather(*(_download(k) for k in keys))
-            except Exception as e:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                raise HTTPException(status_code=502, detail=f"Restore download failed: {e}")
-            # Owner sidecar keeps the multi-tenant guard after a server restart.
-            with open(os.path.join(tmp_dir, ".owner"), "w") as f:
-                f.write(user_id)
-            pulled = True
-            if os.path.isdir(job_dir):
-                for fname in os.listdir(tmp_dir):
-                    shutil.move(os.path.join(tmp_dir, fname), os.path.join(job_dir, fname))
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                os.utime(job_dir, None)
-            else:
-                os.rename(tmp_dir, job_dir)
-
-        # Register (or refresh) the in-memory job — same shape as
-        # _recover_jobs_from_disk, so every edit endpoint works unchanged.
-        json_files = glob.glob(os.path.join(job_dir, "*_metadata.json"))
-        if not json_files:
-            raise HTTPException(status_code=502, detail="Project metadata missing")
-        with open(json_files[0], 'r') as f:
-            data = json.load(f)
-        base_name = os.path.basename(json_files[0]).replace('_metadata.json', '')
-        clips = data.get('shorts', [])
-        for i, clip in enumerate(clips):
-            if not clip.get('video_url'):
-                clip['video_url'] = (
-                    f"/videos/{job_id}/"
-                    f"{_canonical_clip_file(job_dir, base_name, i)}")
-        if any(watermarked.is_marked(c.get("server_file") or "")
-               for c in (proj.state or {}).get("clips", [])):
-            watermarked.mark_job(job_dir)
-        jobs[job_id] = {
-            'status': 'completed',
-            'logs': _TimedLog(["♻️ Project restored from your library."]),
-            'output_dir': job_dir,
-            'user_id': user_id,
-            'result': {'clips': clips, 'cost_analysis': data.get('cost_analysis')},
-        }
-    if pulled:
-        print(f"♻️  Restored {job_id} from the library (working files were gone).")
-    return pulled
-
-
-async def _restore_for_public_path(job_id: str) -> bool:
-    """Restorer for the /videos mount: a miss under /videos/<job_id>/ pulls
-    the project back from R2 for its owner, without a session. Those files
-    are public by job id already (the mount has no auth), so this grants
-    nothing new; it only stops a reopened project's players from 404ing
-    while the API side is still restoring it. True means "look again".
-    """
-    if not BILLING_ENABLED or not _JOB_ID_RE.match(job_id or ""):
-        return False
-    from sqlalchemy import select
-    from cloud.models import Project
-    from cloud import database as cloud_db
-    async with cloud_db.session() as s:
-        proj = (await s.execute(
-            select(Project).where(Project.job_id == job_id)
-        )).scalar_one_or_none()
-    if proj is None:
-        return False
-    try:
-        await _restore_job_files(job_id, proj, str(proj.user_id))
-    except HTTPException as e:
-        print(f"⚠️  /videos restore of {job_id} failed: {e.detail}")
-        return False
-    except Exception as e:
-        print(f"⚠️  /videos restore of {job_id} failed: {e}")
-        return False
-    return True
-
-
-async def _ensure_job_files(job_id: str, request: Request) -> bool:
-    """Make a completed job usable again after its working files vanished.
-
-    OUTPUT_DIR is not durable — a container restart or redeploy wipes it — so
-    endpoints that read a job's files would 404 on a project the user can still
-    see in their library. Pull it back from R2 on demand (same path as the
-    explicit /restore), so editing keeps working instead of dead-ending.
-
-    Returns True when the job is available afterwards. Never raises: callers
-    keep their own 404s for jobs that genuinely don't exist.
-    """
-    job_dir = os.path.join(OUTPUT_DIR, job_id)
-    if job_id in jobs and glob.glob(os.path.join(job_dir, "*_metadata.json")):
-        return True
-    if not BILLING_ENABLED:
-        return False
-    try:
-        await restore_project(job_id, request)
-        return True
-    except HTTPException:
-        return False
-    except Exception as e:
-        print(f"⚠️  Auto-restore failed for {job_id}: {e}")
-        return False
 
 
 from editor import VideoEditor
@@ -5329,7 +5092,6 @@ async def edit_clip(
     if not final_api_key:
         raise gemini_missing_error()
 
-    await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -5530,7 +5292,6 @@ class SubtitleRequest(BaseModel):
 @app.get("/api/clip/{job_id}/{clip_index}/transcript")
 async def get_clip_transcript(job_id: str, clip_index: int, request: Request):
     """Return word-level captions for a specific clip, formatted for Remotion."""
-    await _ensure_job_files(job_id, request)
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -5625,7 +5386,6 @@ async def get_clip_edl(job_id: str, clip_index: int, request: Request):
     """The clip's editable recipe: which source segments it was cut from, the
     word timeline around them, and whether the source is still available for
     cuts outside the original range."""
-    await _ensure_job_files(job_id, request)
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[job_id]
@@ -5727,7 +5487,7 @@ class RerenderRequest(BaseModel):
 _FRAMING_STRATEGIES = {"auto": None, "full": "WIDE", "track": "TRACK"}
 
 
-# One lock per job (same pattern as _restore_locks): rerenders on the same job
+# One lock per job: rerenders on the same job
 # share metadata.json and the canonical files, so they must not interleave.
 _rerender_locks: Dict[str, asyncio.Lock] = {}
 
@@ -5749,7 +5509,6 @@ async def rerender_clip(req: RerenderRequest, request: Request):
       already aged out.
     """
     await require_managed_entitlement(request)
-    await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
@@ -5966,7 +5725,6 @@ async def get_clip_scenes(job_id: str, clip_index: int, request: Request):
     # Entitlement too, not just ownership: listing scenes cuts the clip from
     # source, runs scene detection and encodes a preview — real compute.
     await require_managed_entitlement(request)
-    await _ensure_job_files(job_id, request)
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[job_id]
@@ -6123,7 +5881,6 @@ async def set_clip_background(req: ClipBackgroundRequest, request: Request):
     This is a delivery edit and does not alter the clean canonical source.
     """
     await require_managed_entitlement(request)
-    await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
@@ -6253,7 +6010,6 @@ async def edit_clip_watermark(
 ):
     """Burn an uploaded PNG/WebP logo into the current delivered clip."""
     await require_managed_entitlement(request)
-    await _ensure_job_files(job_id, request)
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[job_id]
@@ -6358,7 +6114,6 @@ async def reframe_clip(req: ReframeRequest, request: Request):
     every override onto the wrong shot.
     """
     await require_managed_entitlement(request)
-    await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
@@ -6576,7 +6331,6 @@ async def generate_effects_config(
     if not final_api_key:
         raise gemini_missing_error()
 
-    await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -6693,7 +6447,6 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
         req = req.model_copy(update={k: v for k, v in preset.items()
                                      if k not in req.model_fields_set})
     await require_managed_entitlement(request)
-    await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     
@@ -6923,7 +6676,6 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
     ``subtitled_<ts>_`` one, so removing is just choosing the other file.
     """
     await require_managed_entitlement(request)
-    await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
@@ -6987,7 +6739,6 @@ class HookRequest(BaseModel):
 @app.post("/api/hook")
 async def add_hook(req: HookRequest, request: Request):
     await require_managed_entitlement(request)
-    await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -7145,7 +6896,6 @@ async def translate_clip(
     if not x_elevenlabs_key:
         raise HTTPException(status_code=400, detail="Missing X-ElevenLabs-Key header")
 
-    await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -7259,7 +7009,6 @@ def _post_video_blocking(url, headers, data, file_path, filename, timeout):
 
 @app.post("/api/social/post")
 async def post_to_socials(req: SocialPostRequest, request: Request):
-    await _ensure_job_files(req.job_id, request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
@@ -8216,749 +7965,3 @@ async def thumbnail_publish_status(publish_id: str, request: Request):
     record = publish_jobs[publish_id]
     await _assert_job_owner(request, record)
     return {k: v for k, v in record.items() if k != "user_id"}
-
-
-# ═══════════════════════════════════════════════════════════════════════
-# SaaSShorts: AI UGC Video Generator for SaaS Products
-# ═══════════════════════════════════════════════════════════════════════
-
-from saasshorts import (
-    scrape_website,
-    research_saas_online,
-    analyze_saas,
-    generate_scripts,
-    generate_full_video,
-    generate_actor_images,
-    get_elevenlabs_voices,
-    DEFAULT_VOICES,
-)
-
-# State for SaaSShorts jobs (separate from video processing jobs)
-saas_jobs: Dict[str, Dict] = {}
-
-
-class SaaSAnalyzeRequest(BaseModel):
-    url: Optional[str] = None
-    description: Optional[str] = None  # Manual product/business description
-    num_scripts: int = 3
-    style: str = "ugc"
-    language: str = "en"
-    actor_gender: str = "female"
-
-
-@app.post("/api/saasshorts/analyze")
-async def saasshorts_analyze(
-    req: SaaSAnalyzeRequest,
-    request: Request,
-):
-    """Analyze a URL or manual description and generate video scripts."""
-    gemini_key = await resolve_gemini(request)
-    if not gemini_key:
-        raise gemini_missing_error()
-
-    if not req.url and not req.description:
-        raise HTTPException(status_code=400, detail="Provide a URL or a product description")
-
-    # Meter the managed Gemini research/analysis (no-op for self-host).
-    saas_minutes = _cloud_config.MANAGED_ANALYSIS_MINUTES if BILLING_ENABLED else 0
-    reservation_id = await reserve_managed_action(request, saas_minutes, "saasshorts", "saasshorts_analyze")
-
-    try:
-        loop = asyncio.get_event_loop()
-
-        def run_analysis():
-            web_research = None
-
-            if req.url and req.url.strip():
-                # URL provided: full scrape + research pipeline
-                scraped = scrape_website(req.url)
-                web_research = research_saas_online(req.url, gemini_key)
-                analysis = analyze_saas(scraped, gemini_key, web_research=web_research)
-            else:
-                # Manual description: build analysis from description
-                analysis = {
-                    "product_name": req.description.split(",")[0].strip()[:60] if req.description else "Product",
-                    "description": req.description,
-                    "value_proposition": req.description,
-                    "target_audience": "general audience",
-                    "key_features": [req.description],
-                    "pain_points": [],
-                    "tone": "casual and authentic",
-                }
-
-            scripts = generate_scripts(analysis, gemini_key, req.num_scripts, req.style, req.language, req.actor_gender)
-            return {
-                "analysis": analysis,
-                "scripts": scripts,
-                "web_research": web_research,
-            }
-
-        result = await loop.run_in_executor(None, run_analysis)
-        if reservation_id:
-            await _metering.commit_reservation(reservation_id)
-        return result
-
-    except Exception as e:
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-class SaaSActorRequest(BaseModel):
-    actor_description: str
-    num_options: int = 3
-    product_description: Optional[str] = None
-
-
-@app.post("/api/saasshorts/actor-upload")
-async def saasshorts_actor_upload(request: Request, file: UploadFile = File(...)):
-    """Upload a custom actor image (stored locally only, not S3)."""
-    # SaaSShorts is part of the paid product — require entitlement in cloud mode
-    # (no-op for self-host) so anonymous callers can't drive server work.
-    await require_managed_entitlement(request)
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="File must be an image")
-
-    try:
-        # Bounded read: an actor image has no business being large. Cap it so an
-        # anonymous caller can't stream a multi-GB body into RAM (OOM DoS).
-        ACTOR_IMAGE_MAX_BYTES = 25 * 1024 * 1024  # 25 MB
-        content = await file.read(ACTOR_IMAGE_MAX_BYTES + 1)
-        if len(content) > ACTOR_IMAGE_MAX_BYTES:
-            raise HTTPException(status_code=413, detail="Image too large (max 25 MB)")
-
-        # Validate minimum size
-        if len(content) < 1000:
-            raise HTTPException(status_code=400, detail="File too small to be a valid image")
-
-        upload_id = uuid.uuid4().hex[:8]
-        upload_dir = os.path.join(OUTPUT_DIR, "actor_uploads")
-        os.makedirs(upload_dir, exist_ok=True)
-        filename = f"custom_{upload_id}.png"
-        file_path = os.path.join(upload_dir, filename)
-
-        with open(file_path, "wb") as f:
-            f.write(content)
-
-        return {"url": f"/videos/actor_uploads/{filename}"}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/api/saasshorts/actor-options")
-async def saasshorts_actor_options(
-    req: SaaSActorRequest,
-    request: Request,
-    x_fal_key: Optional[str] = Header(None, alias="X-Fal-Key"),
-):
-    """Generate multiple actor image options for the user to choose from."""
-    await require_managed_entitlement(request)
-    fal_key = x_fal_key
-    if not fal_key:
-        raise HTTPException(status_code=400, detail="Missing fal.ai API Key")
-
-    try:
-        job_id = str(uuid.uuid4())
-        out_dir = os.path.join(OUTPUT_DIR, f"saas_actors_{job_id}")
-        os.makedirs(out_dir, exist_ok=True)
-
-        loop = asyncio.get_running_loop()
-        import functools
-        paths = await loop.run_in_executor(
-            None,
-            functools.partial(
-                generate_actor_images,
-                req.actor_description, fal_key, out_dir, "actor", req.num_options,
-                product_description=req.product_description,
-            ),
-        )
-
-        # Upload each actor image to public S3 with description
-        desc = req.actor_description
-        if req.product_description:
-            desc += f" (holding {req.product_description})"
-        urls = []
-        for p in paths:
-            s3_url = upload_actor_to_s3(p, description=desc)
-            if s3_url:
-                urls.append(s3_url)
-            else:
-                # Fallback to local URL if S3 fails
-                urls.append(f"/videos/saas_actors_{job_id}/{os.path.basename(p)}")
-
-        return {"images": urls}
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/api/saasshorts/gallery")
-async def saasshorts_video_gallery(limit: int = 50):
-    """List all UGC videos from the public gallery."""
-    try:
-        loop = asyncio.get_running_loop()
-        videos = await loop.run_in_executor(None, list_video_gallery, limit)
-        return {"videos": videos, "total": len(videos)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-class SaaSPostRequest(BaseModel):
-    job_id: str
-    api_key: Optional[str] = None  # BYOK; ignored for managed users
-    user_id: Optional[str] = None  # BYOK profile; ignored for managed users
-    platforms: List[str]
-    title: Optional[str] = None
-    description: Optional[str] = None
-    scheduled_date: Optional[str] = None
-    timezone: Optional[str] = "UTC"
-
-
-@app.post("/api/saasshorts/post")
-async def saasshorts_post_to_socials(req: SaaSPostRequest, request: Request):
-    """Post an AI Shorts video to social media via Upload-Post."""
-    if req.job_id not in saas_jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    upload_key, forced_profile = await resolve_upload_post(request, req.api_key)
-    if not upload_key:
-        raise HTTPException(status_code=400, detail="Missing Upload-Post API key")
-    post_user = resolve_post_profile(forced_profile, req.user_id)
-
-    job = saas_jobs[req.job_id]
-    await _assert_job_owner(request, job)
-    result = job.get("result")
-    if not result or not result.get("video_url"):
-        raise HTTPException(status_code=400, detail="No video available for this job")
-
-    try:
-        # Resolve video file path
-        video_url = result["video_url"]  # e.g. /videos/saas_xxx/slug_final.mp4
-        rel_path = video_url.replace("/videos/", "")
-        file_path = os.path.join(OUTPUT_DIR, rel_path)
-
-        if not os.path.exists(file_path):
-            raise HTTPException(status_code=404, detail=f"Video file not found")
-
-        script = result.get("script", {})
-        final_title = req.title or script.get("title", "AI Short")
-        final_description = req.description or script.get("caption", "")
-        if not final_description:
-            final_description = script.get("full_narration", "Check this out!")
-
-        url = "https://api.upload-post.com/api/upload"
-        headers = {"Authorization": f"Apikey {upload_key}"}
-
-        data_payload = {
-            "user": post_user,
-            "title": final_title,
-            "platform[]": req.platforms,
-            "async_upload": "true",
-        }
-
-        if req.scheduled_date:
-            data_payload["scheduled_date"] = req.scheduled_date
-            if req.timezone:
-                data_payload["timezone"] = req.timezone
-
-        if "tiktok" in req.platforms:
-            data_payload["tiktok_title"] = final_description
-            data_payload["post_mode"] = TIKTOK_POST_MODE
-        if "instagram" in req.platforms:
-            data_payload["instagram_title"] = final_description
-            data_payload["media_type"] = "REELS"
-        if "youtube" in req.platforms:
-            data_payload["youtube_title"] = final_title
-            data_payload["youtube_description"] = final_description
-            data_payload["privacyStatus"] = "public"
-
-        filename = os.path.basename(file_path)
-        print(f"📡 [AI Shorts] Sending to Upload-Post: {req.platforms}")
-        response = await asyncio.to_thread(
-            _post_video_blocking, url, headers, data_payload, file_path, filename, 120.0
-        )
-
-        if response.status_code not in [200, 201, 202]:
-            raise HTTPException(status_code=response.status_code, detail=f"Upload-Post Error: {response.text}")
-
-        return response.json()
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"❌ [AI Shorts] Post Exception: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-# The gallery and the per-video pages are rendered by this API service, but the
-# app they advertise lives on www. A relative href on `api.` host resolves
-# against `api.`, where `/` is not the app (it is a 404), so every link that
-# crosses hosts is written absolute. `www.openshorts.app/gallery` and
-# `/video/...` 301 to the api host (dashboard/nginx.conf), so the api host is
-# the final domain for those two and the app host is final for everything else.
-APP_HOST = "https://www.openshorts.app"
-GALLERY_HOST = "https://api.openshorts.app"
-
-
-def _json_ld(payload: dict) -> str:
-    """Serialise a JSON-LD payload for an inline <script> block.
-
-    `html.escape()` is the wrong tool here: inside JSON-LD it produces
-    `&amp;quot;` and friends, which is still valid JSON *text* but no longer
-    means what it said, so the crawler reads a literal entity instead of a
-    quote. The right escaping for this context is JSON's own, plus `<>` and `&`
-    as unicode escapes so a title can never close the script tag.
-    """
-    return (
-        json.dumps(payload, ensure_ascii=False)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-    )
-
-
-@app.get("/gallery", response_class=HTMLResponse)
-async def gallery_html_page():
-    """SEO gallery page with all generated UGC videos."""
-    import html as html_mod
-    loop = asyncio.get_running_loop()
-    videos = await loop.run_in_executor(None, list_video_gallery, 100)
-
-    cards_html = ""
-    ld_items = []
-    for i, v in enumerate(videos):
-        # Two versions of the same string on purpose: the HTML one is escaped
-        # for markup, the JSON-LD one is serialised as JSON. Escaping once and
-        # reusing the result in both places is what produced `&amp;amp;`.
-        raw_title = v.get("title", "Untitled")
-        title = html_mod.escape(raw_title)
-        video_url = html_mod.escape(_http_url_or_empty(v.get("video_url", "")))
-        actor_url = html_mod.escape(_http_url_or_empty(v.get("actor_url", "")))
-        video_id = html_mod.escape(str(v.get("video_id", "")))
-        duration = v.get("duration", 0)
-        mode = v.get("video_mode", "")
-        product = html_mod.escape(v.get("product_name", ""))
-        caption = html_mod.escape(v.get("caption", "")[:120])
-
-        mode_badge = '<span style="background:#22c55e;color:#000;padding:2px 8px;border-radius:9999px;font-size:10px;font-weight:700">LOW COST</span>' if mode == "lowcost" else '<span style="background:#8b5cf6;color:#fff;padding:2px 8px;border-radius:9999px;font-size:10px;font-weight:700">PREMIUM</span>'
-
-        cards_html += f'''
-        <a href="/video/{video_id}" style="text-decoration:none;color:inherit">
-          <div style="background:#18181b;border-radius:16px;overflow:hidden;border:1px solid #27272a;transition:transform 0.2s" onmouseover="this.style.transform='scale(1.02)'" onmouseout="this.style.transform='scale(1)'">
-            <div style="position:relative;aspect-ratio:9/16;background:#000">
-              <video src="{video_url}" poster="{actor_url}" muted playsinline preload="metadata"
-                     onmouseenter="this.play()" onmouseleave="this.pause();this.currentTime=0"
-                     style="width:100%;height:100%;object-fit:cover"></video>
-              <div style="position:absolute;top:8px;right:8px">{mode_badge}</div>
-            </div>
-            <div style="padding:12px">
-              <h2 style="font-size:14px;font-weight:600;margin:0 0 4px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{title}</h2>
-              <p style="font-size:11px;color:#71717a;margin:0">{duration:.0f}s · {product}</p>
-            </div>
-          </div>
-        </a>'''
-
-        ld_items.append(
-            {
-                "@type": "ListItem",
-                "position": i + 1,
-                # The apex 301s to www, which 301s to here: name the host the
-                # page is actually served from.
-                "url": f"{GALLERY_HOST}/video/{video_id}",
-                "name": raw_title,
-            }
-        )
-
-    ld_json = _json_ld(
-        {
-            "@context": "https://schema.org",
-            "@type": "CollectionPage",
-            "name": "AI UGC Video Gallery",
-            "mainEntity": {
-                "@type": "ItemList",
-                "numberOfItems": len(videos),
-                "itemListElement": ld_items,
-            },
-        }
-    )
-
-    return f'''<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AI UGC Video Gallery | OpenShorts</title>
-<meta name="description" content="Browse {len(videos)} AI-generated UGC marketing videos. Create viral TikTok and Instagram Reels for your SaaS product.">
-<meta name="robots" content="index, follow">
-<link rel="canonical" href="{GALLERY_HOST}/gallery">
-<meta property="og:title" content="AI UGC Video Gallery | OpenShorts">
-<meta property="og:type" content="website">
-<meta property="og:description" content="Browse AI-generated UGC marketing videos for SaaS products.">
-<script type="application/ld+json">{ld_json}</script>
-<style>
-*{{margin:0;padding:0;box-sizing:border-box}}
-body{{background:#0a0a0c;color:#e4e4e7;font-family:-apple-system,BlinkMacSystemFont,sans-serif}}
-.grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:20px;padding:20px;max-width:1400px;margin:0 auto}}
-nav{{padding:20px 40px;border-bottom:1px solid #27272a;display:flex;align-items:center;justify-content:space-between}}
-h1{{font-size:28px;font-weight:700;padding:40px 20px 0;text-align:center}}
-.subtitle{{text-align:center;color:#71717a;font-size:14px;padding:8px 20px 20px}}
-.cta{{display:inline-block;background:#8b5cf6;color:#fff;padding:10px 24px;border-radius:12px;text-decoration:none;font-weight:600;font-size:14px}}
-</style>
-</head>
-<body>
-<nav><strong style="font-size:18px">OpenShorts</strong><a href="{APP_HOST}/" class="cta">Create Your Video</a></nav>
-<h1>AI-Generated UGC Videos</h1>
-<p class="subtitle">{len(videos)} videos generated · Low Cost & Premium modes</p>
-<div class="grid">{cards_html}</div>
-<div style="text-align:center;padding:40px"><a href="{APP_HOST}/" class="cta">Create Your Own UGC Video</a></div>
-</body></html>'''
-
-
-def _http_url_or_empty(value) -> str:
-    """``value`` if it is an http(s) URL, else "" (no javascript:/data:)."""
-    value = str(value or "").strip()
-    return value if re.match(r"(?i)^https?://", value) else ""
-
-
-@app.get("/video/{video_id}", response_class=HTMLResponse)
-async def video_html_page(video_id: str):
-    """SEO individual video page with og:video meta tags."""
-    import html as html_mod
-    loop = asyncio.get_running_loop()
-    videos = await loop.run_in_executor(None, list_video_gallery, 200)
-    meta = next((v for v in videos if v.get("video_id") == video_id), None)
-    if not meta:
-        raise HTTPException(status_code=404, detail="Video not found")
-
-    # Raw values feed the JSON-LD (serialised as JSON by _json_ld) while the
-    # escaped ones feed the markup; they are not interchangeable.
-    raw_title = meta.get("title", "Untitled")
-    raw_caption = meta.get("caption", "")
-    title = html_mod.escape(raw_title)
-    caption = html_mod.escape(raw_caption)
-    narration = html_mod.escape(meta.get("full_narration", ""))
-    # Everything below lands in markup, generated from user input (product
-    # page scrape, Gemini output): escape it all, and only let http(s) URLs
-    # into src/href/content so a javascript: URL cannot ride along either.
-    raw_video_url = _http_url_or_empty(meta.get("video_url", ""))
-    raw_actor_url = _http_url_or_empty(meta.get("actor_url", ""))
-    video_url = html_mod.escape(raw_video_url)
-    actor_url = html_mod.escape(raw_actor_url)
-    duration = meta.get("duration", 0)
-    mode = meta.get("video_mode", "")
-    product = html_mod.escape(meta.get("product_name", ""))
-    product_url = html_mod.escape(_http_url_or_empty(meta.get("product_url", "")))
-    raw_language = str(meta.get("language", "en") or "en")
-    language = raw_language if re.fullmatch(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?", raw_language) else "en"
-    hashtags = html_mod.escape(" ".join(str(h) for h in (meta.get("hashtags") or [])))
-    cost = meta.get("cost_estimate", {}).get("total", 0)
-    created = meta.get("created_at", "")
-    actor_desc = html_mod.escape(meta.get("actor_description", ""))
-
-    ld_json = _json_ld(
-        {
-            "@context": "https://schema.org",
-            "@type": "VideoObject",
-            "name": raw_title,
-            "description": raw_caption,
-            "thumbnailUrl": raw_actor_url,
-            "contentUrl": raw_video_url,
-            "uploadDate": created,
-            "duration": f"PT{int(duration)}S",
-            "width": 1080,
-            "height": 1920,
-            "inLanguage": language,
-        }
-    )
-
-    mode_label = "Low Cost" if mode == "lowcost" else "Premium"
-
-    return f'''<!DOCTYPE html>
-<html lang="{language}">
-<head>
-<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} - AI UGC Video | OpenShorts</title>
-<meta name="description" content="{caption} {hashtags}">
-<link rel="canonical" href="{GALLERY_HOST}/video/{video_id}">
-<meta property="og:type" content="video.other">
-<meta property="og:title" content="{title}">
-<meta property="og:description" content="{caption}">
-<meta property="og:video" content="{video_url}">
-<meta property="og:video:type" content="video/mp4">
-<meta property="og:video:width" content="1080">
-<meta property="og:video:height" content="1920">
-<meta property="og:image" content="{actor_url}">
-<meta name="twitter:card" content="player">
-<meta name="twitter:title" content="{title}">
-<meta name="twitter:image" content="{actor_url}">
-<script type="application/ld+json">{ld_json}</script>
-<style>
-*{{margin:0;padding:0;box-sizing:border-box}}
-body{{background:#0a0a0c;color:#e4e4e7;font-family:-apple-system,BlinkMacSystemFont,sans-serif}}
-nav{{padding:20px 40px;border-bottom:1px solid #27272a;display:flex;align-items:center;gap:16px}}
-nav a{{color:#a1a1aa;text-decoration:none;font-size:14px}}
-.container{{max-width:1000px;margin:0 auto;padding:40px 20px;display:grid;grid-template-columns:1fr 1fr;gap:40px}}
-@media(max-width:768px){{.container{{grid-template-columns:1fr}}}}
-video{{width:100%;border-radius:16px;background:#000}}
-h1{{font-size:22px;font-weight:700;margin-bottom:8px}}
-.meta{{color:#71717a;font-size:13px;margin-bottom:20px}}
-.section{{margin-bottom:20px}}
-.section h2{{font-size:13px;color:#71717a;text-transform:uppercase;letter-spacing:1px;margin-bottom:6px}}
-.section p{{font-size:14px;line-height:1.6}}
-.badge{{display:inline-block;padding:3px 10px;border-radius:9999px;font-size:11px;font-weight:700}}
-.cta{{display:inline-block;background:#8b5cf6;color:#fff;padding:10px 24px;border-radius:12px;text-decoration:none;font-weight:600;font-size:14px;margin-top:20px}}
-</style>
-</head>
-<body>
-<nav><strong>OpenShorts</strong><a href="{GALLERY_HOST}/gallery">Gallery</a><span style="color:#3f3f46">›</span><span style="color:#e4e4e7;font-size:14px">{title}</span></nav>
-<div class="container">
-<div><video src="{video_url}" poster="{actor_url}" controls autoplay playsinline style="aspect-ratio:9/16;object-fit:cover"></video></div>
-<div>
-<h1>{title}</h1>
-<p class="meta">{duration:.0f}s · {mode_label} · ${cost:.2f} · {product}</p>
-<div class="section"><h2>Caption</h2><p>{caption}</p><p style="color:#8b5cf6;margin-top:4px">{hashtags}</p></div>
-<div class="section"><h2>Script</h2><p>{narration}</p></div>
-<div class="section"><h2>Actor</h2><p>{actor_desc}</p></div>
-{f'<div class="section"><h2>Product</h2><p><a href="{product_url}" style="color:#8b5cf6" target="_blank">{product}</a></p></div>' if product_url else ''}
-<a href="{GALLERY_HOST}/gallery">← Back to Gallery</a>
-<br><a href="{APP_HOST}/" class="cta">Create Your Own</a>
-</div>
-</div>
-</body></html>'''
-
-
-@app.get("/api/saasshorts/actor-gallery")
-async def saasshorts_actor_gallery():
-    """List all previously generated actor images from public S3."""
-    try:
-        loop = asyncio.get_running_loop()
-        images = await loop.run_in_executor(None, list_actor_gallery)
-        return {"images": images}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-class SaaSGenerateRequest(BaseModel):
-    script: dict
-    voice_id: Optional[str] = None
-    actor_description: Optional[str] = None
-    selected_actor_url: Optional[str] = None  # Pre-selected actor image URL
-    retry_job_id: Optional[str] = None
-    video_mode: str = "lowcost"  # "lowcost" or "premium"
-    # Publishing to the public /gallery is opt-in: generated videos carry the
-    # user's product name, URL and full script.
-    share_to_gallery: bool = False
-
-
-@app.post("/api/saasshorts/generate")
-async def saasshorts_generate(
-    req: SaaSGenerateRequest,
-    request: Request,
-    x_fal_key: Optional[str] = Header(None, alias="X-Fal-Key"),
-    x_elevenlabs_key: Optional[str] = Header(None, alias="X-ElevenLabs-Key"),
-):
-    """Generate a SaaS UGC video from a script. Returns a job_id for polling."""
-    await require_managed_entitlement(request)
-    fal_key = x_fal_key
-    elevenlabs_key = x_elevenlabs_key
-
-    if not fal_key:
-        raise HTTPException(status_code=400, detail="Missing fal.ai API Key (X-Fal-Key header)")
-    if not elevenlabs_key:
-        raise HTTPException(status_code=400, detail="Missing ElevenLabs API Key (X-ElevenLabs-Key header)")
-
-    # Support retry: reuse output_dir so cached assets (image, voice, head, broll) are kept
-    reused = False
-    if req.retry_job_id:
-        # Check memory first, then disk. _safe_under() blocks a crafted
-        # retry_job_id like "../../tmp/x" from escaping OUTPUT_DIR (the listdir
-        # below deletes files and the pipeline writes here). A known in-memory
-        # job keeps its trusted stored path.
-        if req.retry_job_id in saas_jobs:
-            await _assert_job_owner(request, saas_jobs[req.retry_job_id])
-            old_dir = saas_jobs[req.retry_job_id]["output_dir"]
-        else:
-            old_dir = _safe_under(OUTPUT_DIR, f"saas_{req.retry_job_id}")
-
-        if old_dir and os.path.isdir(old_dir):
-            job_id = req.retry_job_id
-            job_output_dir = old_dir
-            reused = True
-            # Clear the 0-byte final video so pipeline re-generates it
-            for f in os.listdir(old_dir):
-                fp = os.path.join(old_dir, f)
-                if f.endswith("_final.mp4") and os.path.getsize(fp) == 0:
-                    os.remove(fp)
-            saas_jobs[job_id] = {
-                "user_id": await _owner_id(request),
-                "status": "processing",
-                "logs": _TimedLog([f"Retrying job {job_id[:8]}... reusing cached assets from disk."]),
-                "result": None,
-                "output_dir": job_output_dir,
-            }
-
-    if not reused:
-        job_id = str(uuid.uuid4())
-        job_output_dir = os.path.join(OUTPUT_DIR, f"saas_{job_id}")
-        os.makedirs(job_output_dir, exist_ok=True)
-        saas_jobs[job_id] = {
-            "user_id": await _owner_id(request),
-            "status": "processing",
-            "logs": _TimedLog(["SaaSShorts job started."]),
-            "result": None,
-            "output_dir": job_output_dir,
-        }
-
-    # If user selected a pre-generated actor, resolve it to a local path
-    selected_actor_path = None
-    if req.selected_actor_url:
-        if req.selected_actor_url.startswith("http"):
-            # Download from S3 public URL to job output dir
-            import httpx
-            from security_utils import assert_public_url
-            actor_local = os.path.join(job_output_dir, "selected_actor.png")
-
-            def _fetch_actor():
-                # SSRF guard: block private / metadata hosts before fetching.
-                safe_actor_url = assert_public_url(req.selected_actor_url)
-                with httpx.Client(timeout=30.0) as client:
-                    resp = client.get(safe_actor_url)
-                if resp.status_code != 200:
-                    return None
-                with open(actor_local, "wb") as f:
-                    f.write(resp.content)
-                return actor_local
-
-            try:
-                # Off the event loop: DNS check + a download of up to 30 s.
-                selected_actor_path = await asyncio.to_thread(_fetch_actor)
-            except Exception:
-                pass
-        else:
-            # Sanitize against traversal — the client controls selected_actor_url.
-            src = _safe_under(OUTPUT_DIR, req.selected_actor_url.replace("/videos/", "").lstrip("/"))
-            if src and os.path.exists(src):
-                selected_actor_path = src
-
-    config = {
-        "fal_key": fal_key,
-        "elevenlabs_key": elevenlabs_key,
-        "voice_id": req.voice_id or "21m00Tcm4TlvDq8ikWAM",
-        "actor_description": req.actor_description,
-        "selected_actor_path": selected_actor_path,
-        "video_mode": req.video_mode,
-    }
-
-    async def run_generation():
-        await concurrency_semaphore.acquire()
-        try:
-            loop = asyncio.get_running_loop()
-
-            def log_msg(msg):
-                print(f"[SaaSShorts Job {job_id[:8]}] {msg}")
-                if job_id in saas_jobs:
-                    saas_jobs[job_id]["logs"].append(msg)
-
-            def run():
-                return generate_full_video(req.script, config, job_output_dir, log_msg)
-
-            result = await loop.run_in_executor(None, run)
-
-            if job_id in saas_jobs:
-                video_filename = result["video_filename"]
-                saas_jobs[job_id]["status"] = "completed"
-                saas_jobs[job_id]["result"] = {
-                    "video_url": f"/videos/saas_{job_id}/{video_filename}",
-                    "video_filename": video_filename,
-                    "duration": result.get("duration", 0),
-                    "cost_estimate": result.get("cost_estimate", {}),
-                    "script": req.script,
-                }
-                saas_jobs[job_id]["logs"].append("Video generation completed!")
-
-                # Upload to public gallery — opt-in only: the metadata carries
-                # the user's product name, URL and full script.
-                if req.share_to_gallery:
-                    try:
-                        gallery_meta = {
-                            "title": req.script.get("title", "Untitled"),
-                            "hook_text": req.script.get("hook_text", ""),
-                            "caption": req.script.get("caption", ""),
-                            "hashtags": req.script.get("hashtags", []),
-                            "full_narration": req.script.get("full_narration", ""),
-                            "actor_description": req.script.get("actor_description", ""),
-                            "style": req.script.get("style", "ugc"),
-                            "language": req.script.get("language", "en"),
-                            "duration": result.get("duration", 0),
-                            "video_mode": req.video_mode,
-                            "product_name": req.script.get("_product_name", ""),
-                            "product_url": req.script.get("_product_url", ""),
-                            "segments": req.script.get("segments", []),
-                            "cost_estimate": result.get("cost_estimate", {}),
-                        }
-                        gallery_result = upload_video_to_gallery(
-                            video_path=result["video_path"],
-                            actor_image_path=result.get("actor_image", ""),
-                            metadata=gallery_meta,
-                            video_id=job_id[:8],
-                        )
-                        if gallery_result:
-                            saas_jobs[job_id]["result"]["gallery_video_id"] = gallery_result["video_id"]
-                            log_msg("📤 Uploaded to public gallery.")
-                    except Exception as gallery_err:
-                        log_msg(f"⚠️ Gallery upload skipped: {gallery_err}")
-
-        except Exception as e:
-            print(f"[SaaSShorts] ❌ Job {job_id} failed: {e}")
-            if job_id in saas_jobs:
-                saas_jobs[job_id]["status"] = "failed"
-                saas_jobs[job_id]["logs"].append(f"Error: {str(e)}")
-        finally:
-            concurrency_semaphore.release()
-
-    asyncio.create_task(run_generation())
-
-    return {"job_id": job_id, "status": "processing"}
-
-
-@app.get("/api/saasshorts/status/{job_id}")
-async def saasshorts_status(job_id: str, request: Request):
-    """Poll SaaSShorts job status."""
-    if job_id not in saas_jobs:
-        raise HTTPException(status_code=404, detail="SaaSShorts job not found")
-
-    job = saas_jobs[job_id]
-    await _assert_job_owner(request, job)
-    return {
-        "status": job["status"],
-        "logs": job["logs"],
-        "result": job.get("result"),
-    }
-
-
-@app.get("/api/saasshorts/voices")
-async def saasshorts_voices(
-    x_elevenlabs_key: Optional[str] = Header(None, alias="X-ElevenLabs-Key"),
-):
-    """List available ElevenLabs voices."""
-    if x_elevenlabs_key:
-        try:
-            loop = asyncio.get_event_loop()
-            voices = await loop.run_in_executor(
-                None, get_elevenlabs_voices, x_elevenlabs_key
-            )
-            if voices:
-                return {"voices": voices, "source": "elevenlabs"}
-        except Exception:
-            pass
-
-    # Fallback to default voices
-    return {
-        "voices": [
-            {"voice_id": vid, "name": name, "category": "default"}
-            for name, vid in DEFAULT_VOICES.items()
-        ],
-        "source": "defaults",
-    }

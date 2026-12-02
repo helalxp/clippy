@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import Modal from './ui/Modal';
 import { apiJson } from '../lib/api';
-import { track } from '../lib/analytics';
 
 const DISMISS_KEY = 'os_watermark_notice_dismissed';
 const SEEN_PREFIX = 'os_watermark_noticed_';
@@ -41,7 +40,6 @@ export default function WatermarkModal({ onClose, onContinue, onUpgrade, preview
 
   useEffect(() => {
     markWatermarkNoticed(jobId);
-    track('WatermarkNoticeSeen', { props: { source } });
   }, [jobId, source]);
 
   useEffect(() => {
@@ -59,7 +57,6 @@ export default function WatermarkModal({ onClose, onContinue, onUpgrade, preview
   };
 
   const upgrade = () => {
-    track('WatermarkNoticeUpgrade', { props: { source } });
     if (source === 'download') onContinue?.();
     close(false);
     if (onUpgrade) onUpgrade({ source: 'watermark', highlight: 'starter' });

@@ -13,7 +13,7 @@ same directory are still public to whoever has the job id.
 import pytest
 
 media_auth = pytest.importorskip("media_auth")
-restoring_static = pytest.importorskip("restoring_static")
+pytest.importorskip("guarded_static")
 
 
 class TestTheGuardIsWiredIn:

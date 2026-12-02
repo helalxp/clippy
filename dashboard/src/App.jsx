@@ -1,10 +1,9 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Bot, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Mail, Loader2, Download, FolderOpen, Menu, Lock, Rocket, MessageCircle } from 'lucide-react';
+import { Upload, Sparkles, Youtube, Instagram, Share2, ChevronDown, Check, Activity, LayoutDashboard, Settings, Plus, History, X, Terminal, Shield, LayoutGrid, Image, Globe, RotateCcw, Calendar, AlertTriangle, KeyRound, Users, Smartphone, ExternalLink, Copy, CheckCircle2, Loader2, Download, FolderOpen, Menu, Lock, MessageCircle } from 'lucide-react';
 import KeyInput from './components/KeyInput';
 import LocalModelSettings from './components/LocalModelSettings';
 import DesktopUpdaterCard from './components/DesktopUpdaterCard';
 import MediaInput from './components/MediaInput';
-import McpConnectCard from './components/McpConnectCard';
 import ResultCard from './components/ResultCard';
 import ProcessingAnimation from './components/ProcessingAnimation';
 // import Gallery from './components/Gallery';
@@ -18,7 +17,6 @@ import UsageMeter from './components/UsageMeter';
 import TopUpModal from './components/TopUpModal';
 import WatermarkModal, { watermarkNoticeDismissed } from './components/WatermarkModal';
 import { getApiUrl } from './config';
-import StarBanner from './components/StarBanner';
 import PlanChoiceModal from './components/PlanChoiceModal';
 import ClipTutorial from './components/ClipTutorial';
 import OnboardingSurvey from './components/OnboardingSurvey';
@@ -26,16 +24,15 @@ import TrialUpgradeModal from './components/TrialUpgradeModal';
 import LoginModal from './components/LoginModal';
 import TrialGate from './components/TrialGate';
 import AdvancedBanner from './components/AdvancedBanner';
-import HistoryTab from './components/HistoryTab';
+import LocalLibraryTab from './components/LocalLibraryTab';
 import ReferenceTemplateLibrary from './components/ReferenceTemplateLibrary';
-import AutopilotTab from './components/AutopilotTab';
 import CommunityHighlightsConnections from './components/CommunityHighlightsConnections';
 import CommunityHighlightsMonitor from './components/CommunityHighlightsMonitor';
 import ProfileMenu from './components/ProfileMenu';
 import Modal from './components/ui/Modal';
 import { useAuth } from './contexts/AuthContext';
 import { apiFetch, apiJson, QuotaError, QUOTA_WALL_EVENT } from './lib/api';
-import { track } from './lib/analytics';
+import { requiresGenerationKey } from './lib/generationGate';
 
 // Enhanced "Encryption" using XOR + Base64 with a Salt
 // This is better than plain Base64 but still client-side.
@@ -598,23 +595,6 @@ function App() {
     handleClipStateChange(index, { activeLayers: null, serverVideoFile: newFile });
   };
 
-  // Reopen an archived project from the History tab: the backend re-downloads
-  // its files from R2 into the server's working dir and returns the full state.
-  const restoreProject = async (projectJobId) => {
-    const data = await apiJson(`/api/projects/${projectJobId}/restore`, { method: 'POST' });
-    flushClipState();
-    setProjectState(data.project_state || null);
-    setNoSource(true);
-    setJobId(data.job_id);
-    setResults(data.result || null);
-    setLogs(['♻️ Project restored from your library.']);
-    setLogTimes([Date.now() / 1000]);
-    setProcessingMedia(null);
-    setQualityGate(null);
-    setStatus('complete');
-    setActiveTab('dashboard');
-  };
-
   // Apply one subtitle style to every clip of the job, sequentially.
   const handleBulkSubtitles = async (options) => {
     const clips = results?.clips || [];
@@ -680,7 +660,7 @@ function App() {
         throw new Error(detail || `Download failed (HTTP ${res.status}).`);
       }
 
-      const filename = `Clippy-clips-${jobId.slice(0, 8)}.zip`;
+      const filename = `Omniclips-clips-${jobId.slice(0, 8)}.zip`;
       const total = Number(res.headers.get('content-length')) || 0;
       if (typeof nativeInvoke === 'function') {
         target = await nativeInvoke('begin_file_download', { filename });
@@ -940,12 +920,8 @@ function App() {
     }
   };
 
-  // Hosted is paid-only (no BYOK core). Self-host uses BYOK keys.
-  // `keysMissing` now means "self-host BYOK keys missing" — it never fires on hosted.
-  // A self-hosted server running the moment picker on a local LLM
-  // (LLM_BASE_URL) does not need a Gemini key for the core pipeline.
-  const geminiOk = !!apiKey || !!localLlm;
-  const keysMissing = !billingEnabled && (!geminiOk || !uploadPostKey);
+  // Upload-Post is needed for publishing, not local clip generation.
+  const keysMissing = requiresGenerationKey({ billingEnabled, geminiKey: apiKey, localLlm });
   const needsPlan = billingEnabled && !isManaged;   // hosted, signed-out or no active plan/trial
 
   // Fresh sign-up: Clip Generator tutorial (AuthContext set os_show_clip_tutorial
@@ -1008,9 +984,8 @@ function App() {
   // Deep links into a tab: #app?tab=autopilot (Autopilot emails, the social
   // connect page's return URL). Read once per hash change, then the query is
   // dropped so a reload does not keep forcing the tab.
-  const [autopilotConnected, setAutopilotConnected] = useState(false);
   useEffect(() => {
-    const DEEP_LINK_TABS = ['autopilot', 'history', 'settings', 'thumbnails', 'dashboard'];
+    const DEEP_LINK_TABS = ['history', 'settings', 'thumbnails', 'dashboard'];
     const apply = () => {
       const hash = window.location.hash || '';
       if (!hash.startsWith('#app?')) return;
@@ -1018,7 +993,6 @@ function App() {
       const tab = params.get('tab');
       if (!tab || !DEEP_LINK_TABS.includes(tab)) return;  // e.g. #app?tutorial=1
       setActiveTab(tab);
-      if (tab === 'autopilot' && params.get('connected') === '1') setAutopilotConnected(true);
       try { window.history.replaceState(null, '', '#app'); } catch (_) { /* ignore */ }
     };
     apply();
@@ -1029,7 +1003,6 @@ function App() {
   useEffect(() => {
     if (tutorialPhase === 'coach' && status === 'complete' && (results?.clips?.length > 0)) {
       setTutorialPhase('celebrate');
-      track('ClipTutorialCompleted', { props: { clips: results.clips.length } });
     }
   }, [tutorialPhase, status, results]);
 
@@ -1041,18 +1014,16 @@ function App() {
   const startTutorial = () => {
     try { localStorage.setItem('os_clip_tutorial', 'coach'); } catch (_) { /* ignore */ }
     try { localStorage.removeItem('os_show_clip_tutorial'); } catch (_) { /* ignore */ }
-    track('ClipTutorialStarted');
     setTutorialPhase('coach');
     setActiveTab('dashboard');
   };
   const skipTutorial = () => {
-    track('ClipTutorialSkipped', { props: { phase: tutorialPhase } });
     finishTutorial();
   };
   // Included in the plan (fully managed, no keys): Clip Generator + YouTube Studio.
-  // Advanced (bring your own fal.ai + ElevenLabs keys): AI Shorts + AI Agent.
+  // Advanced (bring your own fal.ai + ElevenLabs keys): AI Shorts.
   const INCLUDED_TOOL_TABS = ['dashboard', 'thumbnails'];
-  const ADVANCED_TOOL_TABS = ['saasshorts', 'ai-agent'];
+  const ADVANCED_TOOL_TABS = ['saasshorts'];
   const TOOL_NAMES = { dashboard: 'the Clip Generator', thumbnails: 'the YouTube Studio' };
   const gateThisTab = needsPlan && INCLUDED_TOOL_TABS.includes(activeTab);      // included tool, no plan yet
   const advancedThisTab = billingEnabled && ADVANCED_TOOL_TABS.includes(activeTab); // BYOK-notice tools
@@ -1062,15 +1033,6 @@ function App() {
   // also counts as "not connected" — that is the 97% case.
   const connectedSocials = ((userProfiles.find((p) => p.username === uploadUserId) || userProfiles[0])?.connected) || [];
   const showSocialNudge = isManaged && !socialNudgeDismissed && connectedSocials.length === 0 && !tutorialLock;
-
-  // One Seen event per job, only when the banner actually rendered.
-  const socialNudgeSeenRef = useRef(null);
-  useEffect(() => {
-    if (status === 'complete' && (results?.clips?.length > 0) && showSocialNudge && socialNudgeSeenRef.current !== jobId) {
-      socialNudgeSeenRef.current = jobId;
-      track('SocialNudgeSeen', { props: { clips: results.clips.length } });
-    }
-  }, [status, results, showSocialNudge, jobId]);
 
   // Managed users connect their socials via Upload-Post's branded hosted page.
   const handleConnectSocials = async () => {
@@ -1206,12 +1168,6 @@ function App() {
       setJobId(resData.job_id);
       setPartialJob(resData.partial || null);
       setFirstVideoJob(!!resData.first_video);
-      // The server clipped past the balance on its own (no wall): the first
-      // video whole, or the first N minutes of a later one.
-      if (resData.first_video) track('FirstVideoGrant');
-      else if (resData.partial && data.maxMinutes == null) {
-        track('AutoPartial', { props: { processed: resData.partial.processed_minutes, total: resData.partial.total_minutes } });
-      }
       if (data.type === 'thumbnail_session') {
         setProcessingMedia({ type: 'server', payload: `/api/source/${resData.job_id}` });
       }
@@ -1236,7 +1192,6 @@ function App() {
             partialMinutes: partial,
             onPartial: partial
               ? () => {
-                  track('PartialClipChosen', { props: { required: e.minutesRequired, partial } });
                   setShowTopUp(false);
                   handleProcess({ ...data, maxMinutes: partial }, forceLowQuality);
                 }
@@ -1270,7 +1225,6 @@ function App() {
     const pending = peekPendingJob();
     if (!pending || pending.stamp === resumedStampRef.current) return;
     resumedStampRef.current = pending.stamp;
-    track('JobResumedAfterSignin', { props: { type: pending.data?.type || 'unknown' } });
     handleProcessRef.current(pending.data);
   }, [billingEnabled, isSignedIn]);
 
@@ -1337,8 +1291,6 @@ function App() {
     { id: 'thumbnails', ord: '07', icon: Image, label: 'Thumbnail Studio', short: 'thumbnails', primary: true, section: 'Creative Tools' },
     { id: 'saasshorts', ord: '08', icon: Sparkles, label: 'AI Shorts / UGC', short: 'ai shorts', byok: true, primary: true, section: 'Creative Tools' },
     { id: 'ugc-gallery', ord: '09', icon: LayoutGrid, label: 'UGC Gallery', short: 'gallery', section: 'Creative Tools' },
-    ...(billingEnabled ? [{ id: 'autopilot', ord: '10', icon: Rocket, label: 'Autopilot', short: 'autopilot', isNew: true, section: 'Creative Tools' }] : []),
-    { id: 'ai-agent', ord: '11', icon: Bot, label: 'AI Agents', short: 'agents', byok: true, section: 'Automation' },
     { id: 'settings', ord: '12', icon: Settings, label: 'Settings & Integrations', short: 'settings', section: 'Automation' },
   ];
   const navGroups = ['Workspace', 'Creative Tools', 'Automation'];
@@ -1387,14 +1339,7 @@ function App() {
         className="flex items-center gap-2 px-3 py-2 text-xs lowercase text-muted hover:text-ink2 transition-colors"
       >
         <svg height="14" viewBox="0 0 16 16" version="1.1" width="14" aria-hidden="true" fill="currentColor" className="shrink-0"><path fillRule="evenodd" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"></path></svg>
-        <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>Clippy source</span>
-      </a>
-      <a
-        href="mailto:info@openshorts.app"
-        className="flex items-center gap-2 px-3 py-2 text-xs lowercase text-muted hover:text-ink2 transition-colors"
-      >
-        <Mail size={14} className="shrink-0" />
-        <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>info@openshorts.app</span>
+        <span className={collapsed ? 'hidden lg:block truncate' : 'truncate'}>Source code</span>
       </a>
     </>
   );
@@ -1403,9 +1348,9 @@ function App() {
   // entirely — an unlabelled 80px rail ate a fifth of a phone screen.
   const Sidebar = () => (
     <div className="hidden md:flex w-20 lg:w-64 bg-paper2 border-r border-rule flex-col h-full shrink-0 transition-all duration-300">
-      <button onClick={() => goToTab('dashboard')} className="p-6 flex items-center gap-3 text-left" title="Clippy workspace">
-        <div className="w-8 h-8 bg-brass text-brassink rounded-input flex items-center justify-center shrink-0 shadow-lg shadow-brass/20 font-bold">C</div>
-        <span className="font-display text-lg text-ink hidden lg:block">Clippy</span>
+      <button onClick={() => goToTab('dashboard')} className="p-6 flex items-center gap-3 text-left" title="Omniclips workspace">
+        <div className="w-8 h-8 bg-brass text-brassink rounded-input flex items-center justify-center shrink-0 shadow-lg shadow-brass/20 font-bold">O</div>
+        <span className="font-display text-lg text-ink hidden lg:block">Omniclips</span>
       </button>
 
       <nav className="flex-1 px-4 py-4 space-y-1">
@@ -1463,8 +1408,8 @@ function App() {
       <div className="relative w-[17rem] max-w-[82vw] h-full bg-paper2 border-r border-rule flex flex-col animate-slide-in-left">
         <div className="flex items-center justify-between px-5 h-14 border-b border-rule shrink-0">
           <button className="flex items-center gap-2.5" onClick={() => goToTab('dashboard')}>
-            <div className="w-7 h-7 bg-brass text-brassink rounded-input flex items-center justify-center shrink-0 font-bold">C</div>
-            <span className="font-display text-lg text-ink">Clippy</span>
+            <div className="w-7 h-7 bg-brass text-brassink rounded-input flex items-center justify-center shrink-0 font-bold">O</div>
+            <span className="font-display text-lg text-ink">Omniclips</span>
           </button>
           <button
             onClick={() => setNavOpen(false)}
@@ -1572,7 +1517,7 @@ function App() {
               <Menu size={20} />
             </button>
             <span data-tutorial="nav-clips" className="md:hidden font-display lowercase text-base text-ink truncate">
-              {activeNav?.label || 'openshorts'}
+              {activeNav?.label || 'Omniclips'}
             </span>
             {status !== 'idle' && (
               <button
@@ -1625,17 +1570,13 @@ function App() {
               <button
                 onClick={() => (billingEnabled && !isSignedIn ? setShowLogin(true) : goToTab('settings'))}
                 className="badge-warn hover:brightness-125 transition-all hidden sm:inline-flex"
-                title="Configure API keys or choose a plan"
+                title="Configure a Gemini API key"
               >
                 <AlertTriangle size={12} />
                 <span className="hidden md:inline">
-                  {!geminiOk && !uploadPostKey
-                    ? 'Gemini & Upload-Post keys missing'
-                    : !geminiOk
-                      ? 'Gemini API Key Missing'
-                      : 'Upload-Post API Key Missing'}
+                  Gemini API Key Missing
                 </span>
-                <span className="md:hidden">keys missing</span>
+                <span className="md:hidden">key missing</span>
               </button>
             )}
           </div>
@@ -1647,13 +1588,9 @@ function App() {
             <div className="flex items-start sm:items-center gap-2.5 sm:gap-3 text-sm text-ink2 min-w-0 flex-1">
               <KeyRound size={16} className="shrink-0 text-warn mt-0.5 sm:mt-0" />
               <div className="min-w-0">
-                <span className="font-medium text-ink">Required API keys missing.</span>{' '}
+                <span className="font-medium text-ink">Gemini API key missing.</span>{' '}
                 <span className="text-muted">
-                  {!geminiOk && !uploadPostKey
-                    ? 'Set your Gemini and Upload-Post API keys to use OpenShorts.'
-                    : !geminiOk
-                      ? 'Set your Gemini API key to use OpenShorts.'
-                      : 'Set your Upload-Post API key to use OpenShorts.'}
+                  Set your Gemini API key to create clips with Omniclips.
                 </span>
               </div>
             </div>
@@ -1706,7 +1643,7 @@ function App() {
                 </div>
                 <CommunityHighlightsConnections onConnectionsChange={setCommunityProviderConnections} />
                 <CommunityHighlightsMonitor connections={communityProviderConnections} geminiApiKey={apiKey} onOpenJob={openCommunityHighlightJob} />
-                <p className="text-xs text-muted">Generated Shorts open in Clippy’s results screen. Publishing is always a separate action.</p>
+                <p className="text-xs text-muted">Generated Shorts open in Omniclips’ results screen. Publishing is always a separate action.</p>
               </div>
             </div>
           )}
@@ -1729,9 +1666,6 @@ function App() {
                   from optional model weights. Cloud accounts do not expose local paths. */}
               {!billingEnabled && <LocalModelSettings />}
 
-              {/* Self-hosted installs have no account page, so the agent
-                  how-to lives here; cloud users get it (with OAuth) in Account. */}
-              {!billingEnabled && <div className="mb-6 mt-8"><McpConnectCard cloud={false} /></div>}
               {isManaged ? (
                 <div className="card p-6 mb-2">
                   <div className="flex items-center justify-between mb-3">
@@ -1956,121 +1890,6 @@ function App() {
             <SaaShortsTab geminiApiKey={apiKey} elevenLabsKey={elevenLabsKey} falKey={falKey} uploadPostKey={uploadPostKey} uploadUserId={uploadUserId} managed={isManaged} />
           )}
 
-          {/* View: AI Agent */}
-          {activeTab === 'ai-agent' && (
-            <div className="h-full overflow-y-auto custom-scrollbar p-4 sm:p-6 md:p-10 animate-fade">
-              <div className="max-w-4xl mx-auto space-y-8">
-
-                {/* Header */}
-                <div className="space-y-3">
-                  <p className="eyebrow flex items-center gap-2">
-                    <Bot size={12} /> 03 · AI AGENT · AUTONOMOUS SKILL
-                  </p>
-                  <h1 className="font-display lowercase text-3xl md:text-4xl text-ink">
-                    Your Personal Clipping Team
-                  </h1>
-                  <p className="text-muted text-base md:text-lg leading-relaxed max-w-2xl">
-                    Drop your videos in a folder and a team of AI clippers picks the viral moments, edits them, and queues them for your approval — like having a 24/7 short-form editing crew on autopilot.
-                  </p>
-                </div>
-
-                {/* Mobile-format warning */}
-                <div className="px-4 py-3 rounded-card border border-rule bg-paper2 flex items-start gap-3">
-                  <Smartphone size={18} className="text-warn shrink-0 mt-0.5" />
-                  <div className="text-sm text-ink2">
-                    <p className="font-medium text-ink mb-1">Upload videos already in vertical (9:16) mobile format.</p>
-                    <p className="text-muted leading-relaxed">
-                      The agent does not reframe horizontal footage. Make sure every source video is shot or pre-cropped to mobile/portrait format before dropping it into the input folder.
-                    </p>
-                  </div>
-                </div>
-
-                {/* Workflow */}
-                <div className="grid md:grid-cols-3 gap-4">
-                  <div className="card p-5 space-y-2">
-                    <div className="w-10 h-10 rounded-input bg-paper3 flex items-center justify-center">
-                      <Upload size={18} className="text-brass" />
-                    </div>
-                    <h3 className="font-medium text-ink lowercase">1. Drop your videos</h3>
-                    <p className="text-xs text-muted leading-relaxed">
-                      Put your long-form vertical footage in the watched folder. The skill picks one video per run.
-                    </p>
-                  </div>
-
-                  <div className="card p-5 space-y-2">
-                    <div className="w-10 h-10 rounded-input bg-paper3 flex items-center justify-center">
-                      <Users size={18} className="text-brass" />
-                    </div>
-                    <h3 className="font-medium text-ink lowercase">2. AI clippers work</h3>
-                    <p className="text-xs text-muted leading-relaxed">
-                      Whisper transcribes, Gemini 3 Flash spots viral beats, FFmpeg cuts each clip and adds a hook overlay.
-                    </p>
-                  </div>
-
-                  <div className="card p-5 space-y-2">
-                    <div className="w-10 h-10 rounded-input bg-paper3 flex items-center justify-center">
-                      <CheckCircle2 size={18} className="text-brass" />
-                    </div>
-                    <h3 className="font-medium text-ink lowercase">3. You validate, it ships</h3>
-                    <p className="text-xs text-muted leading-relaxed">
-                      Approve the candidates you like and the skill auto-publishes them to TikTok, Reels and YouTube Shorts via Upload-Post.
-                    </p>
-                  </div>
-                </div>
-
-                {/* Repo CTA */}
-                <div className="card p-6 md:p-8 space-y-5">
-                  <div className="flex items-start justify-between gap-4 flex-wrap">
-                    <div>
-                      <h2 className="font-display lowercase text-xl text-ink mb-1">skill-autoshorts</h2>
-                      <p className="text-sm text-muted">
-                        The Claude Code skill that powers this workflow. Install it once and trigger it whenever you want a fresh batch of clips.
-                      </p>
-                    </div>
-                    <a
-                      href="https://github.com/mutonby/skill-autoshorts"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn-primary py-2 px-4 text-sm shrink-0"
-                    >
-                      View on GitHub <ExternalLink size={14} />
-                    </a>
-                  </div>
-
-                  <div className="bg-paper border border-rule rounded-card p-4 font-mono text-xs text-ink2 flex items-center justify-between gap-3">
-                    <span className="truncate">git clone https://github.com/mutonby/skill-autoshorts</span>
-                    <button
-                      onClick={() => navigator.clipboard.writeText('git clone https://github.com/mutonby/skill-autoshorts')}
-                      className="text-muted hover:text-ink transition-colors shrink-0"
-                      title="Copy"
-                    >
-                      <Copy size={14} />
-                    </button>
-                  </div>
-
-                  <div className="grid sm:grid-cols-2 gap-3 text-sm">
-                    <div className="flex items-start gap-2 text-ink2">
-                      <Check size={16} className="text-brass shrink-0 mt-0.5" />
-                      <span>Daily batch — picks one long video per run</span>
-                    </div>
-                    <div className="flex items-start gap-2 text-ink2">
-                      <Check size={16} className="text-brass shrink-0 mt-0.5" />
-                      <span>Whisper transcription with word-level timing</span>
-                    </div>
-                    <div className="flex items-start gap-2 text-ink2">
-                      <Check size={16} className="text-brass shrink-0 mt-0.5" />
-                      <span>Gemini 3 Flash multimodal moment detection</span>
-                    </div>
-                    <div className="flex items-start gap-2 text-ink2">
-                      <Check size={16} className="text-brass shrink-0 mt-0.5" />
-                      <span>Auto-publish to TikTok, Reels & YouTube Shorts</span>
-                    </div>
-                  </div>
-                </div>
-
-              </div>
-            </div>
-          )}
 
           {/* View: UGC Gallery */}
           {activeTab === 'ugc-gallery' && (
@@ -2081,30 +1900,6 @@ function App() {
             </div>
           )}
 
-          {/* View: Autopilot */}
-          {activeTab === 'autopilot' && (
-            <div className="h-full overflow-y-auto custom-scrollbar animate-fade">
-              <div className="max-w-6xl mx-auto p-4 sm:p-6 md:p-8">
-                {isSignedIn ? (
-                  <AutopilotTab
-                    onOpenProject={restoreProject}
-                    onUpgrade={() => (isManaged ? openUpsell({ source: 'autopilot' }) : setShowPlanChoice(true))}
-                    justConnected={autopilotConnected}
-                  />
-                ) : (
-                  <div className="max-w-2xl mx-auto card p-8 text-center">
-                    <Rocket size={28} className="mx-auto mb-4 text-brass" />
-                    <h1 className="font-display lowercase text-2xl text-ink mb-2">your channel, clipped on its own</h1>
-                    <p className="text-muted text-sm mb-6">
-                      Connect your YouTube channel and every new video turns into shorts automatically.
-                      Sign in to set it up.
-                    </p>
-                    <button onClick={() => setShowLogin(true)} className="btn-primary">sign in</button>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
 
           {/* View: Templates. The renderer does not yet accept a complete
               template configuration, so this is deliberately a planning and
@@ -2159,7 +1954,7 @@ function App() {
           {activeTab === 'history' && (
             <div className="h-full overflow-y-auto custom-scrollbar animate-fade">
               <div className="max-w-6xl mx-auto p-4 sm:p-6 md:p-8">
-                <HistoryTab onReopenProject={restoreProject} localMode={!billingEnabled} />
+                <LocalLibraryTab />
               </div>
             </div>
           )}
@@ -2198,22 +1993,8 @@ function App() {
                     Create something worth watching.
                   </h1>
                   <p className="text-muted text-[15px] sm:text-lg leading-snug sm:leading-normal max-w-sm sm:max-w-none mx-auto">
-                    Bring in a source video, choose your workflow, and let Clippy find the moments worth sharing.
+                    Bring in a source video, choose your workflow, and let Omniclips find the moments worth sharing.
                   </p>
-                  {/* The same pipeline is an MCP server: point people at the
-                      one place that explains how to drive it from an agent. */}
-                  {!tutorialLock && (
-                  <p className="text-xs text-muted">
-                    Or let an agent do it:{' '}
-                    <a
-                      href={billingEnabled ? '#/account' : '#app'}
-                      onClick={(e) => { if (!billingEnabled) { e.preventDefault(); goToTab('settings'); } }}
-                      className="text-ink2 underline underline-offset-2 hover:text-brass transition-colors"
-                    >
-                      connect Claude, ChatGPT or n8n →
-                    </a>
-                  </p>
-                  )}
                 </div>
 
                 <MediaInput onProcess={handleProcess} isProcessing={status === 'processing'} />
@@ -2228,11 +2009,6 @@ function App() {
                     <History size={18} className="text-brass mb-3" />
                     <p className="text-sm font-medium text-ink">Continue a project</p>
                     <p className="text-xs text-muted mt-1">Reopen generated work from your library.</p>
-                  </button>
-                  <button onClick={() => goToTab('ai-agent')} className="card card-hover p-4 text-left">
-                    <Bot size={18} className="text-brass mb-3" />
-                    <p className="text-sm font-medium text-ink">Work with an agent</p>
-                    <p className="text-xs text-muted mt-1">Connect Codex, Claude, ChatGPT, or n8n through MCP.</p>
                   </button>
                 </div>
 
@@ -2288,7 +2064,7 @@ function App() {
                     </p>
                     {billingEnabled && !['starter', 'creator', 'pro'].includes(plan) && queueInfo.ahead > 0 && (
                       <button
-                        onClick={() => { track('QueueUpsellClick', { props: { position: String(queueInfo.position) } }); if (isManaged) openUpsell({ source: 'queue' }); else setShowPlanChoice(true); }}
+                        onClick={() => { if (isManaged) openUpsell({ source: 'queue' }); else setShowPlanChoice(true); }}
                         className="mt-2 text-xs lowercase text-brass hover:underline"
                       >
                         paid plans skip the line →
@@ -2318,14 +2094,6 @@ function App() {
                     <span className="min-w-0 leading-snug break-words">
                       {logs.length ? logs[logs.length - 1] : 'starting up…'}
                     </span>
-                  </div>
-                )}
-
-                {/* The render is dead time: the user is watching a progress bar
-                    with nothing to do, so this is where the one star ask goes. */}
-                {status === 'processing' && (
-                  <div className="my-3">
-                    <StarBanner message="Got a minute while this renders?" />
                   </div>
                 )}
 
@@ -2472,7 +2240,6 @@ function App() {
                               below can run the full width of the card. */}
                           <button
                             onClick={() => {
-                              track('SocialNudgeDismissed');
                               setSocialNudgeDismissed(true);
                               try { localStorage.setItem('os_social_nudge_dismissed', '1'); } catch (_) { /* ignore */ }
                             }}
@@ -2483,14 +2250,13 @@ function App() {
                           </button>
                         </div>
                         <button
-                          onClick={() => { track('SocialNudgeConnect'); handleConnectSocials(); }}
+                          onClick={handleConnectSocials}
                           className="btn-quiet shrink-0 text-xs py-1.5 px-3 lowercase w-full sm:w-auto"
                         >
                           connect socials →
                         </button>
                         <button
                           onClick={() => {
-                            track('SocialNudgeDismissed');
                             setSocialNudgeDismissed(true);
                             try { localStorage.setItem('os_social_nudge_dismissed', '1'); } catch (_) { /* ignore */ }
                           }}
@@ -2576,11 +2342,7 @@ function App() {
         isOpen={showKeyModal}
         onClose={() => setShowKeyModal(false)}
         eyebrow="SETUP"
-        title={!geminiOk && !uploadPostKey
-          ? 'Required API Keys Missing'
-          : !geminiOk
-            ? 'Gemini API Key Required'
-            : 'Upload-Post API Key Required'}
+        title="Gemini API Key Required"
         footer={
           <div className="flex gap-3">
             <button
@@ -2600,7 +2362,7 @@ function App() {
       >
         <div className="space-y-4">
           <p className="text-sm text-muted">
-            OpenShorts needs both a <strong className="text-ink2">Gemini</strong> API key and an <strong className="text-ink2">Upload-Post</strong> API key. Both have free tiers.
+            Add a <strong className="text-ink2">Gemini</strong> API key to create clips. An Upload-Post key is only needed if you choose to publish clips.
           </p>
 
           {/* Gemini block */}
@@ -2631,36 +2393,6 @@ function App() {
             )}
           </div>
 
-          {/* Upload-Post block */}
-          <div className={`rounded-input p-4 space-y-2 border ${!uploadPostKey ? 'border-rule2' : 'border-rule opacity-70'}`}>
-            <p className="text-xs font-medium text-ink flex items-center gap-2">
-              {uploadPostKey ? <Check size={12} className="text-ok" /> : <AlertTriangle size={12} className="text-warn" />}
-              Upload-Post API Key {uploadPostKey && <span className="text-ok">— set</span>}
-            </p>
-            {!uploadPostKey && (
-              <>
-                <p className="text-xs text-muted">
-                  Required to publish your clips to TikTok, Instagram Reels, and YouTube Shorts. Free tier available, no credit card needed.
-                </p>
-                <ol className="text-xs text-muted space-y-1 list-decimal list-inside">
-                  <li>Register at <a href="https://app.upload-post.com/login" target="_blank" rel="noopener noreferrer" className="text-brass underline">app.upload-post.com</a></li>
-                  <li>Connect your TikTok, Instagram, or YouTube accounts</li>
-                  <li>Go to <a href="https://app.upload-post.com/api-keys" target="_blank" rel="noopener noreferrer" className="text-brass underline">API Keys</a> and generate one</li>
-                  <li>Paste it below</li>
-                </ol>
-                <input
-                  type="text"
-                  placeholder="Paste your Upload-Post API key here..."
-                  className="input-field"
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && e.target.value.trim()) {
-                      setUploadPostKey(e.target.value.trim());
-                    }
-                  }}
-                />
-              </>
-            )}
-          </div>
         </div>
       </Modal>
 

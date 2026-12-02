@@ -444,6 +444,8 @@ class LocalLibrary:
             # Preserve the job's edit/render workspace but never silently retain
             # the original source when the user's retention preference is OFF.
             for item in source_dir.iterdir():
+                if item.name == ".library-archive-pending":
+                    continue
                 if source_name and item.name == source_name:
                     continue
                 if item.name.lower().endswith((".zip", ".mp4", ".mov", ".mkv", ".webm")) or item.name.startswith("temp_"):

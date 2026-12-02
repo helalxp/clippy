@@ -6,6 +6,7 @@ the new one must resume only manifests nobody is heartbeating; a status poll
 landing on either instance must answer from disk.
 """
 import asyncio
+import builtins
 import json
 import os
 import time
@@ -66,6 +67,30 @@ class TestHeartbeat:
 
 
 class TestResumeScan:
+    @pytest.mark.parametrize("billing", [False, True])
+    def test_proxy_budget_is_checked_only_for_hosted_resume(self, out, monkeypatch, billing):
+        from types import SimpleNamespace
+
+        _manifest(out, "j1")
+        calls = []
+        original_import = builtins.__import__
+        ledger = SimpleNamespace(budget_exceeded_sync=lambda: True)
+
+        def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "cloud" and "proxy_ledger" in fromlist:
+                calls.append(name)
+                return SimpleNamespace(proxy_ledger=ledger)
+            return original_import(name, globals, locals, fromlist, level)
+
+        monkeypatch.setattr(builtins, "__import__", guarded_import)
+        monkeypatch.setattr(app_module, "BILLING_ENABLED", billing)
+        monkeypatch.setenv("PROXY_URL", "http://proxy.example")
+        app_module._resume_interrupted_jobs()
+        assert bool(calls) is billing
+        job = app_module.jobs["j1"]
+        assert job["status"] == "queued"
+        assert job["env"].get("PROXY_URL") == (None if billing else "http://proxy.example")
+
     def test_busy_elsewhere_is_skipped_but_reservation_kept(self, out):
         _manifest(out, "j1", instance="other", heartbeat=time.time())
         keep = app_module._resume_interrupted_jobs()

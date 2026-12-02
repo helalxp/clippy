@@ -150,7 +150,7 @@ export default function LocalLibraryTab() {
   const moveDataDirectory = async () => {
     if (!destinationDirectory || movingData) return;
     const confirmed = window.confirm(
-      'Move all Clippy data to this folder? This includes generated output, your Library projects, uploads, cached Whisper models, and reference templates. The app and managed runtimes stay where they are. Keep the destination drive connected whenever you use Clippy.'
+      'Move all Omniclips data to this folder? This includes generated output, your Library projects, uploads, cached Whisper models, and reference templates. The app and managed runtimes stay where they are. Keep the destination drive connected whenever you use Omniclips.'
     );
     if (!confirmed) return;
 
@@ -160,8 +160,8 @@ export default function LocalLibraryTab() {
     try {
       const result = await invoke('move_data_directory', { destination: destinationDirectory });
       const message = result?.previous_location_removed === false
-        ? 'Clippy data moved and the new location is working. The previous data folder could not be removed, so it remains as a backup.'
-        : 'Clippy data folder moved successfully.';
+        ? 'Omniclips data moved and the new location is working. The previous data folder could not be removed, so it remains as a backup.'
+        : 'Omniclips data folder moved successfully.';
       try {
         sessionStorage.setItem('clippy-storage-move-notice', message);
       } catch {
@@ -169,7 +169,7 @@ export default function LocalLibraryTab() {
       }
       window.location.reload();
     } catch (err) {
-      setError(err?.message || 'Could not move the Clippy data folder.');
+      setError(err?.message || 'Could not move the Omniclips data folder.');
       setReloadRequired(true);
     } finally {
       setMovingData(false);
@@ -336,7 +336,7 @@ export default function LocalLibraryTab() {
     try {
       const response = await apiFetch(`/api/library/projects/${selected.project_id}/download-all`);
       const safeTitle = (selected.title || 'project').replace(/[^a-z0-9-_ ]/gi, '').trim().slice(0, 60) || 'project';
-      const path = await saveResponse(response, `Clippy-${safeTitle}.zip`);
+      const path = await saveResponse(response, `Omniclips-${safeTitle}.zip`);
       setDownloadPath(path);
       setNotice(path === 'your browser Downloads folder' ? 'ZIP download started in your browser.' : `Saved: ${path}`);
     } catch (err) {
@@ -473,21 +473,21 @@ export default function LocalLibraryTab() {
       {notice && <p className="text-brass text-sm my-4">{notice}</p>}
       {reloadRequired && (
         <div className="flex flex-wrap items-center gap-3 text-sm my-4">
-          <span className="text-muted">The data move ended with an error. Reconnect to Clippy before trying again.</span>
-          <button onClick={() => window.location.reload()} className="btn-ghost px-3 py-2 text-xs">reconnect Clippy</button>
+          <span className="text-muted">The data move ended with an error. Reconnect to Omniclips before trying again.</span>
+          <button onClick={() => window.location.reload()} className="btn-ghost px-3 py-2 text-xs">reconnect Omniclips</button>
         </div>
       )}
       {isDesktop() && (
         <section className="card p-4 mt-5 space-y-3">
           <div className="flex items-center gap-2">
             <HardDrive size={16} className="text-brass" />
-            <p className="text-sm text-ink font-medium">Clippy data location</p>
+            <p className="text-sm text-ink font-medium">Omniclips data location</p>
           </div>
           <p className="text-xs text-muted">
             Current location: <span className="break-all text-ink">{dataDirectory || 'Loading location…'}</span>
           </p>
           <p className="text-xs text-muted">
-            Move the complete data folder, including generation output, your permanent Library, uploads, cached models, and reference templates. Clippy's app and managed runtimes stay in their current installation location. Choose an empty folder on a drive that remains connected while using Clippy.
+            Move the complete data folder, including generation output, your permanent Library, uploads, cached models, and reference templates. Omniclips' app and managed runtimes stay in their current installation location. Choose an empty folder on a drive that remains connected while using Omniclips.
           </p>
           <div className="flex flex-col sm:flex-row gap-2">
             <input
@@ -507,7 +507,7 @@ export default function LocalLibraryTab() {
           {movingData && (
             <div className="space-y-2" role="status" aria-live="polite">
               <div className="flex justify-between gap-3 text-xs text-muted">
-                <span>{moveProgress?.stage === 'starting' ? 'Starting Clippy from the new location…' : 'Copying and verifying your data…'}</span>
+                <span>{moveProgress?.stage === 'starting' ? 'Starting Omniclips from the new location…' : 'Copying and verifying your data…'}</span>
                 <span className="tabular-nums">{Math.round(moveProgress?.progress || 0)}%</span>
               </div>
               <div className="h-1.5 rounded-full bg-paper3 overflow-hidden">
@@ -525,7 +525,7 @@ export default function LocalLibraryTab() {
       <div className="card p-4 mt-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="min-w-0">
           <p className="text-sm text-ink font-medium">Keep original footage for future re-editing</p>
-          <p className="text-xs text-muted mt-1">Off by default. When enabled, Clippy copies the source into each new project's Library folder. Your original file is never moved or deleted. Uses additional disk space.</p>
+          <p className="text-xs text-muted mt-1">Off by default. When enabled, Omniclips copies the source into each new project's Library folder. Your original file is never moved or deleted. Uses additional disk space.</p>
         </div>
         <label className="flex items-center gap-2 text-xs text-ink shrink-0">
           <input type="checkbox" checked={keepSourceDefault} disabled={savingRetention || movingData} onChange={(e) => updateSourceRetention(e.target.checked)} />

@@ -242,6 +242,7 @@ const HOSTED_ENVIRONMENT_DENYLIST: &[&str] = &[
     "MANAGED_GEMINI_API_KEY",
     "MANAGED_UPLOAD_POST_API_KEY",
     "OAUTH_REDIRECT_URI",
+    "OPENPANEL_CLIENT_SECRET",
     "POSTGRES_DB",
     "POSTGRES_PASSWORD",
     "POSTGRES_USER",
@@ -258,6 +259,8 @@ const HOSTED_ENVIRONMENT_DENYLIST: &[&str] = &[
     "SMTP_USER",
     "STRIPE_SECRET_KEY",
     "STRIPE_WEBHOOK_SECRET",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
 ];
 
 fn remove_hosted_environment(command: &mut Command) {

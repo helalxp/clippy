@@ -7,8 +7,6 @@
 import { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { getApiUrl } from '../config';
 import { apiFetch, apiJson, getToken, setToken, clearToken } from '../lib/api';
-import { track, identify, reset as resetAnalytics } from '../lib/analytics';
-import { report as reportAttribution } from '../lib/attribution';
 import { readPendingPlan } from '../lib/pendingPlan';
 
 const AuthContext = createContext(null);
@@ -26,8 +24,6 @@ export function AuthProvider({ children }) {
     try {
       const data = await apiJson('/api/me');
       setMe(data);
-      // Same profileId (user uuid) the server-side events use.
-      identify(data?.user, { plan: data?.plan || 'free' });
       return data;
     } catch (e) {
       // Stale/invalid token: drop it and fall back to anonymous BYOK.
@@ -71,14 +67,6 @@ export function AuthProvider({ children }) {
         }
       }
       const signedInMe = await refreshMe();
-      // This handler only runs on the auth redirect, so a resolved user here is
-      // a fresh sign-in / sign-up — the top of the conversion funnel.
-      if (signedInMe?.user) {
-        track('Signup', { props: { method: kind === 'verify' ? 'magic_link' : 'google' } });
-        // Server-side twin of the Signup event: the one place we learn which
-        // channel produced an account. Awaited but never allowed to throw.
-        await reportAttribution(apiJson);
-      }
       // Everyone lands in the app. First-time (unpaid) sign-in gets the Clip
       // Generator tutorial, not a pricing dump — they need one successful job
       // before the rest of the tools unlock. os_welcomed keeps this once-only
@@ -150,7 +138,6 @@ export function AuthProvider({ children }) {
   const logout = useCallback(() => {
     clearToken();
     setMe(null);
-    resetAnalytics();
   }, []);
 
   const value = {

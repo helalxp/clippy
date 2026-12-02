@@ -5,6 +5,7 @@ age-only sweep removed their dir (and source upload) under the worker. The
 user got no clips and the minute reservation stayed held for 3 hours.
 """
 import asyncio
+import json
 import os
 import time
 import types
@@ -103,6 +104,111 @@ class TestJobDirSweep:
         monkeypatch.setattr(app_module, "OUTPUT_MAX_GB", 1 / 1024 ** 3)  # 1 byte
         app_module._enforce_output_size_cap()
         assert live.exists() and not dead.exists()
+
+    def test_unarchived_output_survives_expiry_after_restart(self, disk):
+        out, _ = disk
+        d = _job_dir(out, "unarchived")
+        (d / app_module._UNARCHIVED_JOB_MARKER).touch()
+        (d / "clip.mp4").write_bytes(b"clip")
+        _age(d, OLD)
+        app_module._sweep_expired_job_dirs(time.time())
+        assert (d / "clip.mp4").read_bytes() == b"clip"
+
+    def test_size_cap_preserves_unarchived_output(self, disk, monkeypatch):
+        out, _ = disk
+        d = _job_dir(out, "unarchived")
+        (d / app_module._UNARCHIVED_JOB_MARKER).touch()
+        (d / "clip.mp4").write_bytes(b"clip")
+        monkeypatch.setattr(app_module, "OUTPUT_MAX_GB", 1 / 1024 ** 3)
+        app_module._enforce_output_size_cap()
+        assert (d / "clip.mp4").read_bytes() == b"clip"
+
+
+@pytest.mark.parametrize("archive_fails", [False, True])
+def test_render_protection_released_only_after_archive(disk, monkeypatch, archive_fails):
+    out, _ = disk
+    d = _job_dir(out, "job")
+    (d / "job_metadata.json").write_text(json.dumps({"shorts": [{}]}))
+    (d / "clip.mp4").write_bytes(b"clip")
+    marker = d / app_module._UNARCHIVED_JOB_MARKER
+    app_module.jobs["job"] = {"status": "queued", "logs": []}
+    monkeypatch.setattr(app_module, "BILLING_ENABLED", False)
+    monkeypatch.setattr(app_module, "_update_community_candidate_generation", lambda *args: None)
+    monkeypatch.setattr(app_module, "_clips_actually_rendered", lambda *args: ([{"video_url": "clip.mp4"}], 0))
+
+    def archive(*args):
+        assert marker.is_file()
+        if archive_fails:
+            raise OSError("archive failed")
+        return {"clip_count": 1}
+
+    monkeypatch.setattr(app_module, "local_library", types.SimpleNamespace(
+        update_project_status=lambda *args: None, archive_job=archive))
+
+    def start_process(*args, **kwargs):
+        assert marker.is_file()
+        return types.SimpleNamespace(stdout=None, poll=lambda: 0, returncode=0)
+
+    monkeypatch.setattr(app_module.subprocess, "Popen", start_process)
+    monkeypatch.setattr(app_module.threading, "Thread", lambda **kwargs: types.SimpleNamespace(start=lambda: None))
+    asyncio.run(app_module.run_job("job", {"cmd": [], "env": {}, "output_dir": str(d)}))
+    assert app_module.jobs["job"]["status"] == "completed"
+    assert marker.exists() is archive_fails
+
+
+def test_sync_retries_marked_job_even_if_library_reports_no_changes(disk, monkeypatch):
+    out, _ = disk
+    d = _job_dir(out, "job")
+    marker = d / app_module._UNARCHIVED_JOB_MARKER
+    marker.touch()
+    app_module.jobs["job"] = {"status": "completed", "output_dir": str(d)}
+    monkeypatch.setattr(app_module, "BILLING_ENABLED", False)
+    library = types.SimpleNamespace(is_deleted=lambda _: False, needs_sync=lambda *args: False)
+    monkeypatch.setattr(app_module, "local_library", library)
+
+    def failed_archive(*args):
+        raise OSError("retry failed")
+
+    library.archive_job = failed_archive
+    with pytest.raises(app_module.HTTPException):
+        asyncio.run(app_module.sync_local_library_project("job"))
+    assert marker.exists()
+    library.archive_job = lambda *args: {"clip_count": 1}
+    assert asyncio.run(app_module.sync_local_library_project("job")) == {"clip_count": 1}
+    assert not marker.exists()
+
+
+def test_requested_source_retention_keeps_protection_until_retry(disk, monkeypatch):
+    out, up = disk
+    d = _job_dir(out, "job")
+    marker = d / app_module._UNARCHIVED_JOB_MARKER
+    marker.touch()
+    source = _upload(up, "job")
+    app_module.jobs["job"] = {"status": "completed", "output_dir": str(d)}
+    monkeypatch.setattr(app_module, "BILLING_ENABLED", False)
+    library = types.SimpleNamespace(is_deleted=lambda _: False, needs_sync=lambda *args: False)
+    monkeypatch.setattr(app_module, "local_library", library)
+    library.archive_job = lambda *args: {"source_video": {"retention_requested": True, "retained": False}}
+    asyncio.run(app_module.sync_local_library_project("job"))
+    app_module._sweep_expired_uploads(time.time())
+    assert marker.exists() and source.exists()
+    library.archive_job = lambda *args: {"source_video": {"retention_requested": True, "retained": True}}
+    asyncio.run(app_module.sync_local_library_project("job"))
+    assert not marker.exists()
+
+
+def test_archive_does_not_copy_internal_marker(tmp_path):
+    from local_library import LocalLibrary
+
+    job_id = "12345678-1234-5678-9abc-1234567890ab"
+    d = tmp_path / job_id
+    d.mkdir()
+    (d / app_module._UNARCHIVED_JOB_MARKER).touch()
+    (d / "video_clip_1.mp4").write_bytes(b"clip")
+    (d / "video_metadata.json").write_text(json.dumps({"shorts": [{}]}))
+    library = LocalLibrary(tmp_path / "library")
+    library.archive_job(job_id, d, {}, {"clips": [{"video_url": f"/videos/{job_id}/video_clip_1.mp4"}]})
+    assert not list(library._project_dir(job_id).rglob(app_module._UNARCHIVED_JOB_MARKER))
 
 
 class TestUploadSweep:

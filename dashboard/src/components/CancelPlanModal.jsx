@@ -1,7 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Loader2, Star } from 'lucide-react';
 import { apiJson } from '../lib/api';
-import { track } from '../lib/analytics';
 import Modal from './ui/Modal';
 
 // Mirrors cloud/cancellation.CANCEL_REASONS. A closed list so churn can be
@@ -59,10 +58,6 @@ export default function CancelPlanModal({ plan, periodEnd, onClose, onCanceled }
       .catch(() => {});
   }, []);
 
-  useEffect(() => {
-    if (step === 2 && offer) track('RetentionOfferShown', { props: { plan, reason } });
-  }, [step, offer]); // eslint-disable-line react-hooks/exhaustive-deps
-
   const feedback = () => JSON.stringify({
     reason,
     details: details.trim() || undefined,
@@ -82,7 +77,6 @@ export default function CancelPlanModal({ plan, periodEnd, onClose, onCanceled }
         headers: { 'Content-Type': 'application/json' },
         body: feedback(),
       });
-      track('RetentionOfferAccepted', { props: { plan, reason } });
       setSaved(out);
     } catch (e) {
       setError(e?.detail || 'Could not apply the discount. Please try again or email info@openshorts.app.');
@@ -92,7 +86,6 @@ export default function CancelPlanModal({ plan, periodEnd, onClose, onCanceled }
   };
 
   const keep = () => {
-    track('CancelFlowAbandoned', { props: { step, reason: reason || undefined } });
     onClose();
   };
 
@@ -107,7 +100,6 @@ export default function CancelPlanModal({ plan, periodEnd, onClose, onCanceled }
         headers: { 'Content-Type': 'application/json' },
         body: feedback(),
       });
-      track('SubscriptionCanceled', { props: { plan, reason, rating: rating || undefined, offered: !!offer } });
       onCanceled();
     } catch (e) {
       setError(e?.detail || 'Could not cancel. Please try again or email info@openshorts.app.');

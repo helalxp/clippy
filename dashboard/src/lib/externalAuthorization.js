@@ -11,7 +11,7 @@ export function openAuthorizationPlaceholder() {
     return opened;
   } catch {
     try { opened.close(); } catch (_) { /* best effort */ }
-    throw new Error('Clippy could not secure the authorization window.');
+    throw new Error('Omniclips could not secure the authorization window.');
   }
 }
 
@@ -25,6 +25,6 @@ export function navigateAuthorizationWindow(opened, url) {
     return opened;
   } catch {
     try { opened.close(); } catch (_) { /* best effort */ }
-    throw new Error('Clippy could not open the provider authorization page.');
+    throw new Error('Omniclips could not open the provider authorization page.');
   }
 }

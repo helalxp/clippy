@@ -117,6 +117,15 @@ class TestEmojiScaling:
 
 
 class TestCreateHookImage:
+    def test_larger_font_scale_produces_a_larger_hook(self, tmp_path):
+        text = "Custom Position\n& Size Test"
+        _, small_width, small_height = create_hook_image(
+            text, 800, str(tmp_path / "small.png"), font_scale=0.8)
+        _, large_width, large_height = create_hook_image(
+            text, 800, str(tmp_path / "large.png"), font_scale=1.3)
+        assert large_width > small_width
+        assert large_height > small_height
+
     def test_every_style_renders(self, tmp_path):
         for style in HOOK_STYLES:
             out = str(tmp_path / f"hook_{style}.png")

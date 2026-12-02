@@ -32,9 +32,25 @@ Describe "Assembled Clippy application payload contract" {
             "runtime-contract.json",
             "runtime-manifest-state.ps1",
             "VERSION",
+            "LICENSE",
+            "NOTICE",
             "requirements.txt"
         )) {
             Get-PayloadZipEntry $entry | Should -Not -BeNullOrEmpty -Because "the first-run runtime setup requires $entry"
+        }
+    }
+
+    It "does not ship the deferred agent transport" {
+        foreach ($entry in @("mcp_server.py", "mcp_stdio.py", "mcp_ui.py")) {
+            Get-PayloadZipEntry $entry | Should -BeNullOrEmpty -Because "agent integration is deferred"
+        }
+    }
+
+    It "uses desktop-local mode for setup and packaged smoke imports" {
+        foreach ($script in @('setup-runtime.ps1', 'smoke-test-runtime.ps1')) {
+            $source = Get-Content (Join-Path $PSScriptRoot "../$script") -Raw
+            $source | Should -Match "(?m)^\s*\`$env:CLIPPY_DESKTOP_MODE\s*=\s*'1'"
+            $source | Should -Match "(?m)^\s*\`$env:BILLING_ENABLED\s*=\s*'0'"
         }
     }
 
@@ -73,6 +89,7 @@ Describe "Assembled Clippy application payload contract" {
             "community_highlights/diagnostics.py",
             "community_highlights/state_store.py",
             "local_library.py",
+            "guarded_static.py",
             "render-service/dist/server.js",
             "render-service/node_modules/@remotion/renderer/package.json",
             "remotion/src/index.ts",

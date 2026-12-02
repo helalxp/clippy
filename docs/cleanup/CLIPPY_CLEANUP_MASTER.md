@@ -1,12 +1,12 @@
 # Clippy Cleanup Master Plan
 
 **Repository:** https://github.com/helalxp/clippy  
-**Source of truth:** GitHub remote repository  
+**Active working copy:** `D:\openshorts` (local work; remote is historical baseline)
 **Baseline branch:** main  
 **Baseline commit:** 86e674e969d24f78be8a0e72ab40ecca703e471d  
 **Application version:** 0.3.5  
 **Working branch:** cleanup/fresh-start-mainline  
-**Plan status:** Fresh source audit complete; ready to begin Phase 2. Phase 1 legal/provenance clearance remains partially open.
+**Plan status:** Multiple phases are in progress in the local working tree. See `CLAUDE_CODE_HANDOFF.md` for current priorities, evidence, and safeguards; legal/provenance and packaged Windows acceptance remain open.
 
 ## Purpose
 
@@ -15,6 +15,8 @@ Retire inherited OpenShorts hosted-product code and unwanted infrastructure whil
 This ledger governs sequencing and evidence. It is not blanket permission to delete code, external services, provider accounts, or data.
 
 ## Product decisions
+
+The provisional product name is **Omniclips**; the final name remains undecided. Preserve existing storage, credential, installer, and updater identifiers until an explicit migration is designed and tested. Retain legally required upstream notices and attribution.
 
 | Area | Decision | Cleanup treatment |
 |---|---|---|
@@ -46,17 +48,17 @@ This ledger governs sequencing and evidence. It is not blanket permission to del
 
 | Phase | Scope | Status | Exit condition |
 |---|---|---|---|
-| 0 | Current GitHub baseline and repository map | COMPLETE | Remote baseline, product decisions and protected architecture boundaries recorded |
-| 1 | Architecture contracts, licensing, provenance and hosted-service retirement preflight | IN PROGRESS | Current source contracts and compliance evidence documented; owner decisions and unresolved risks explicitly recorded |
-| 2 | Local backend extraction and contract tests | IN PROGRESS | Desktop mode cannot enter hosted mode through stale environment; local APIs and security contracts are proven independent |
-| 3 | Remove hosted SaaS and cloud-only infrastructure | BLOCKED BY PHASE 2 | Cloud routes, imports, callers and dependencies disconnected; local workflows pass focused regression checks |
-| 4 | Remove Docker and Docker-dependent development paths | NOT STARTED | Native Windows build/dev/test path works without Docker references |
-| 5 | Engineering untangling, analytics, dependencies and environment cleanup | NOT STARTED | Dead code and dependencies removed only with reference evidence; no analytics/telemetry remains |
-| 6 | Deferred-feature isolation and handoff documentation | NOT STARTED | Social, Thumbnail Studio, AI UGC and MCP/AI-agent states are explicit and documented |
-| 7 | Product identity, repository, documentation and configuration cleanup | NOT STARTED | No unintended OpenShorts branding or hosted-service assumptions remain |
-| 8 | Apply the approved Clippy UI | NOT STARTED | Core screens, navigation, states and terminology meet the Clippy design direction |
-| 9 | Regression, security and Windows validation | NOT STARTED | Required local, security, packaging and Windows checks pass |
-| 10 | Release readiness and handover | NOT STARTED | Evidence, notices, release artifacts, known limitations and rollback path are complete |
+| 0 | Baseline and repository map | COMPLETE | Baseline and boundaries recorded |
+| 1 | Architecture, licensing and retirement preflight | IN PROGRESS | Contracts recorded; legal and external-service questions remain open |
+| 2 | Local backend boundary and tests | IN PROGRESS | Source checks passed; packaged local behavior still needs acceptance |
+| 3 | Hosted SaaS and cloud-only removal | IN PROGRESS | Major routes removed; remaining callers and shipped payload require audit |
+| 4 | Docker and development paths | IN PROGRESS | Main infrastructure removed; verify native workflow and remaining references |
+| 5 | Dead code, analytics, dependencies and environment | IN PROGRESS | Major telemetry removed; finish reference, dependency and outbound-path audit |
+| 6 | Deferred-feature isolation and handoff | IN PROGRESS | Notices and agent guidance added; finish isolation and classification |
+| 7 | Identity, repository and documentation | IN PROGRESS | Omniclips is provisional; complete branding sweep and handover |
+| 8 | Prototype UI and workflows | IN PROGRESS | Validate actual demo journeys and document limitations |
+| 9 | Regression, security and Windows validation | IN PROGRESS | Source suites passed; fresh package and end-to-end checks remain |
+| 10 | Release readiness and handover | IN PROGRESS | Complete evidence, legal gates, installer acceptance and owner review |
 
 ## Validation-efficiency policy
 
@@ -75,13 +77,13 @@ This ledger governs sequencing and evidence. It is not blanket permission to del
 - Keep one consolidated cleanup pull request for the full effort; do not create a branch or PR for each phase.
 - Commit completed phases and meaningful milestones separately on that branch so the history remains reviewable.
 - Never commit directly to `main` or merge the consolidated cleanup PR without the owner's approval.
-- Treat the GitHub repository as the source of truth for this work; local working-copy state is out of scope.
+- The owner directed continuation in the local working copy. Preserve its uncommitted changes and do not push without a new instruction.
 - Inspect older branches and PRs for unique commits before retiring them. Preserve useful work until it has been reviewed and either ported or explicitly abandoned.
 - The provisional `cleanup/phase-1-cloud-saas-extraction` branch is confirmed identical to `main` and contains no unique commits. It is safe to retire when branch housekeeping is performed.
 - The older `chore/master-cleanup-phase-0` line contains 27 commits not in current `main`, including runtime/supervisor/backend changes. Do not delete or close its associated work until the unique commits are classified and the useful Phase 2 material is ported or explicitly ruled out.
 - PR #27 is stale relative to current `main`. Do not merge or cherry-pick it blindly; audit its unique commits against the current source before deciding its disposition.
 
-## Current Phase 1 findings
+## Historical Phase 1 findings (some have since been addressed)
 
 1. The Tauri supervisor already sets CLIPPY_DESKTOP_MODE=1, generates a per-launch token and starts the backend on loopback.
 2. The supervisor does not currently force BILLING_ENABLED=0 or strip all inherited hosted-service variables. app.py loads dotenv before reading BILLING_ENABLED, so a stale local .env value can still activate the hosted branch.
@@ -107,7 +109,7 @@ Phase 1 can close with documented, owner-accepted open risks, provided no unreso
 3. **Organization size:** up-to-three people is the current owner-provided assumption for this review; re-evaluate if the team or legal structure changes.
 4. **Hosted OpenShorts service:** repository retirement is approved, but the actual state of external hosts, customer records, subscriptions, OAuth grants, databases, backups and object storage must be verified separately before any infrastructure shutdown.
 
-## Current working state
+## Historical working state at the initial Phase 1 audit
 
 - Source baseline inspected from GitHub main at 86e674e969d24f78be8a0e72ab40ecca703e471d.
 - Long-lived cleanup branch: cleanup/fresh-start-mainline. All phases will be committed to this branch and reviewed through one consolidated PR.
@@ -124,7 +126,7 @@ Phase 1 can close with documented, owner-accepted open risks, provided no unreso
 - PR #27 is an old draft based on `61edcd5027e3f4e05c8019896e25af0e1cfa19f3`, with head `3c1c49f7cfff3cf3ae533ccb5f72f9561dedd062`. It has 27 commits, 14 changed files, 2,211 additions and 191 deletions, is 282 commits behind current main, and GitHub reports it as unmergeable/dirty. It is not the cleanup baseline.
 - Do not merge or cherry-pick PR #27. Reimplement any still-needed behavior from current main with fresh tests. Preserve its branch as historical reference until separately retired.
 - The old `cleanup/phase-1-cloud-saas-extraction` branch is identical to current main. The old `chore/master-cleanup-phase-0` branch is the PR #27 head and is 27 commits ahead / 282 behind current main.
-- No cleanup PR has been opened. The intention remains one consolidated PR after the cleanup is complete.
+- The consolidated draft cleanup PR is #48. Local work continues on the same cleanup branch.
 
 ### Newly confirmed source findings
 
@@ -157,7 +159,35 @@ The source-level audit is sufficiently complete to begin Phase 2 on this fresh b
 - Made the shared S3 client factory return no client in managed desktop mode, even if ambient AWS credentials are present. This protects remaining deferred UGC paths from reaching S3 in the desktop runtime.
 - Removed the S3 module's duplicate `.env` loading side effect; the application owns environment loading, and the desktop billing override is established before application imports.
 - Added focused AST and behavior-contract tests for removal of the implicit archive, the now-dead helper chain, desktop billing precedence and the desktop S3 guard.
+- Desktop entry points now skip dotenv loading in managed mode; backend startup is tested in a separate process against a stale dotenv file, with standalone loading and the local Gemini key retained.
+- The supervisor also removes the known hosted Telegram and OpenPanel secrets from its children. This finite denylist is not proof that every possible inherited credential is covered.
+- Local job recovery and process-output handling no longer import the hosted proxy ledger; hosted mode retains the budget and route behavior, while local proxy-byte reporting remains intact.
 
-**Not yet validated:** These changes were committed through the GitHub connector. The focused Python test file and new Rust supervisor test have not been executed in a local runtime in this session. Run them in CI or the normal development environment before treating Phase 2 as complete.
+**Local validation:** The Python boundary, proxy, and job-recovery checks passed (73 passed, 5 skipped). The Rust unit suite passed 29 tests with the previously built payload and without default features. The reused payload does not validate a newly assembled installer; full local workflow and packaged-desktop validation remain necessary.
 
-**Retained deliberately:** `s3_uploader.py` remains for now because active SaaS Shorts/UGC routes still call its actor and video gallery functions. Removing that module before isolating the deferred feature would break those routes and obscure the true dependency boundary.
+### Local cleanup update
+
+- Removed the public website tool backend, generated marketing site, SEO generator, website tool bundles, and disconnected hosted landing, pricing, account and OAuth views. The desktop rights attestation remains; inherited hosted-service policy links were removed rather than presented as this prototype's terms.
+- Removed desktop product telemetry and attribution initialization, event calls, and their now-unused frontend modules. Other hosted backend analytics remain subject to cloud removal.
+- Removed Dockerfiles, Compose files, `.dockerignore` and the Docker-only FFmpeg wrapper and its wrapper-specific tests. Native FFmpeg helpers remain.
+- The backend suite passed 1,527 tests with 32 skipped on Windows, excluding the MCP stdio test file, which did not finish in the local run. The dashboard passed 16 tests and built successfully. These are local source checks, not fresh installer acceptance.
+- Removed hosted R2 project restore and the deferred MCP restore fallback. Local media keeps its path guard and range support; Library and editing regression tests remain in place.
+- Deferred agent routes are absent in managed desktop mode; AI Shorts, UGC Gallery and Thumbnail Studio show an Under investigation notice. Future agent guidance is in `FUTURE_AGENT_INTEGRATION.md`.
+- A fresh application payload was assembled and inspected: it contains the root LICENSE and NOTICE and excludes the deferred MCP modules. An extracted-backend startup smoke passed with billing off, MCP absent and local Library routes present. The 29 Rust unit tests passed against this payload; a complete installer acceptance remains outstanding.
+- After hosted restore removal, the local backend suite passed 1,522 tests with 32 skipped, excluding the MCP stdio file. The renderer production dependency audit reported 19 advisories (including 2 critical); applicability and remediation remain unverified.
+
+### Subsequent local cleanup
+
+- Removed the retired SaaS Shorts/UGC routes, public video pages, `saasshorts.py`, and `s3_uploader.py` after their frontend surfaces were isolated. Their tracked source remains recoverable from Git; existing user media was not deleted.
+- Clipping no longer requires an Upload-Post key. Publishing remains separate and is still pending isolation.
+- Removed unused hosted migration scaffolding and stale operations documentation. The external-service retirement preflight remains applicable.
+- The latest backend suite passed 1,518 tests with 32 skipped, excluding the MCP stdio test file. The dashboard passed 21 tests and built. The previously assembled payload predates this UGC removal and must be rebuilt before package acceptance.
+
+
+## Current handoff update (2026-12-02)
+
+The active state and prioritized remaining work are recorded in `CLAUDE_CODE_HANDOFF.md`. The repository contains substantial uncommitted source, test and documentation changes on `cleanup/fresh-start-mainline` (HEAD `2527784` when documented); preserve them and untracked user data. Earlier entries in this document are a chronological record and are not the present status.
+
+Latest source validation: backend 1,525 passed / 32 skipped, excluding the unfinished MCP stdio test; dashboard 21 passed and production build succeeded. Desktop bootstrap focused checks passed. The prior payload predates recent changes; rebuild and validate the current package before claiming installer acceptance.
+
+The latest sweep removed unused hosted History/Autopilot UI and the upstream promotional banner, updated visible branding, fixed local-mode environment for runtime checks, and protected unarchived job output against temporary cleanup. Protected failed/interrupted jobs need a recovery/discard flow; older unmarked failures are not retroactively protected. See the handoff for details and remaining gates.

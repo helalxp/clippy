@@ -130,11 +130,15 @@ if ($compiledBgutilMain -notmatch '127\.0\.0\.1' -or
 }
 Remove-Item $bgutilSource -Recurse -Force
 
-# Include all top-level Python modules and the Community Highlights package.
-# app.py imports both at backend startup; omitting a package breaks first run.
-Get-ChildItem $repoRoot -File -Filter "*.py" | Copy-Item -Destination $stageRoot
+# Exclude the deferred agent transport from the managed desktop payload.
+$deferredPythonModules = @('mcp_server.py', 'mcp_stdio.py', 'mcp_ui.py')
+Get-ChildItem $repoRoot -File -Filter "*.py" |
+    Where-Object { $_.Name -notin $deferredPythonModules } |
+    Copy-Item -Destination $stageRoot
 Copy-Item (Join-Path $repoRoot "requirements.txt") -Destination $stageRoot
 Copy-Item (Join-Path $repoRoot "VERSION") -Destination $stageRoot
+Copy-Item (Join-Path $repoRoot "LICENSE") -Destination $stageRoot
+Copy-Item (Join-Path $repoRoot "NOTICE") -Destination $stageRoot
 
 # Native-app OAuth values are public application configuration. Google's generated
 # Desktop-app client_secret is not confidential and must not be used as proof of
@@ -221,8 +225,11 @@ $requiredPayloadFiles = @(
     "community_highlights\state_store.py",
     "community-highlights-oauth.json",
     "local_library.py",
+    "guarded_static.py",
     "requirements.txt",
     "VERSION",
+    "LICENSE",
+    "NOTICE",
     "setup-runtime.ps1",
     "runtime-archive.ps1",
     "runtime-health.ps1",
