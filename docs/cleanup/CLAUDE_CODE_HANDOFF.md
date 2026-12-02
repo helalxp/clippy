@@ -59,3 +59,7 @@ Community Highlights was unmounted on tab navigation, losing monitor state. The 
 ## Local-only sweep (2026-12-02)
 
 See `LOCAL_ONLY_SWEEP_20261202.md` for the current inventory, confirmed orphan removals, remaining hosted/publishing dependencies, and validation. The sweep is in progress; a new installer must be built after these changes.
+
+## Desktop sweep continuation
+
+The latest local desktop publishing and thumbnail isolation, retained hosted/cloud source, network inventory, and fresh test results are in `LOCAL_ONLY_SWEEP_20261202.md`. Rebuild and validate the installer after these changes; do not claim hosted source removal or an exhaustive network audit.

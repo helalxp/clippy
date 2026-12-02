@@ -133,8 +133,8 @@ try {
     Write-Warning "Could not remove temporary bgutil checkout at ${bgutilSource}: $_"
 }
 
-# Exclude the deferred agent transport from the managed desktop payload.
-$deferredPythonModules = @('mcp_server.py', 'mcp_stdio.py', 'mcp_ui.py')
+# Exclude deferred agent and thumbnail modules from the managed desktop payload.
+$deferredPythonModules = @('mcp_server.py', 'mcp_stdio.py', 'mcp_ui.py', 'thumbnail.py')
 Get-ChildItem $repoRoot -File -Filter "*.py" |
     Where-Object { $_.Name -notin $deferredPythonModules } |
     Copy-Item -Destination $stageRoot

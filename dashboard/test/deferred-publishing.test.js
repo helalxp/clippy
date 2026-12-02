@@ -7,6 +7,6 @@ test('prototype defers publishing without exposing clip posting or batch schedul
   const result = readFileSync(new URL('../src/components/ResultCard.jsx', import.meta.url), 'utf8');
   assert.match(app, /<DeferredFeature title="Publishing Studio"/);
   assert.doesNotMatch(app, /ScheduleWeekModal|schedule week|Publish these clips straight from here/);
-  assert.doesNotMatch(app, /fetchUserProfiles\(\{ silent: true \}\)/);
+  assert.doesNotMatch(app, /fetchUserProfiles|uploadPostKey|\/api\/social\//);
   assert.doesNotMatch(result, /\/api\/social\/post|setShowModal\(true\)|Post Modal/);
 });

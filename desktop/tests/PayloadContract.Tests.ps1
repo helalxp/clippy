@@ -40,8 +40,8 @@ Describe "Assembled Clippy application payload contract" {
         }
     }
 
-    It "does not ship the deferred agent transport" {
-        foreach ($entry in @("mcp_server.py", "mcp_stdio.py", "mcp_ui.py")) {
+    It "does not ship deferred agent or thumbnail modules" {
+        foreach ($entry in @("mcp_server.py", "mcp_stdio.py", "mcp_ui.py", "thumbnail.py")) {
             Get-PayloadZipEntry $entry | Should -BeNullOrEmpty -Because "agent integration is deferred"
         }
     }

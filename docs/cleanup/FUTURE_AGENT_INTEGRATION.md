@@ -10,3 +10,5 @@ authentication, supported operations, consent and credential handling, and
 compatibility with the desktop supervisor. Design and test it against the
 current desktop API; do not point registry metadata at an inherited hosted
 service or assume old hosted credentials and account flows still exist.
+
+The retained standalone MCP implementation references retired social posting routes. It is excluded from the managed desktop payload and is not a working publishing integration; redesign and test its tool/API contract before enabling it.

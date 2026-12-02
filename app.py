@@ -34,7 +34,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from typing import Any, Dict, Optional, List
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks
+from fastapi import APIRouter, FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
@@ -300,31 +300,6 @@ async def resolve_upload_post(request: Request, body_key: Optional[str] = None):
     header = request.headers.get("X-Upload-Post-Key")
     key = header or body_key or os.environ.get("UPLOAD_POST_API_KEY")
     return key, None
-
-
-def resolve_post_profile(forced_profile: Optional[str], client_profile: Optional[str]) -> str:
-    """The Upload-Post profile to act as, for posting/scheduling/analytics.
-
-    Fails closed on purpose. Every call site used to read
-    ``forced_profile or client_profile``, which quietly honours whatever
-    profile the *client* asked for if the server ever failed to resolve its
-    own — one refactor of ``resolve_upload_post`` away from letting a cloud
-    user schedule into someone else's connected accounts. In cloud mode the
-    client value is never consulted: either the server knows the caller's
-    profile or the request is refused.
-    """
-    if BILLING_ENABLED:
-        if not forced_profile:
-            raise HTTPException(
-                status_code=503,
-                detail="Could not resolve your social profile. Please try again.")
-        return forced_profile
-    # Self-host: no user model, the caller owns the Upload-Post account whose
-    # key resolved above, so it picks its own profile.
-    profile = forced_profile or client_profile
-    if not profile:
-        raise HTTPException(status_code=400, detail="Missing Upload-Post user profile")
-    return profile
 
 
 def upgrade_url(src: str = "api", plan: str = "starter") -> str:
@@ -5069,8 +5044,9 @@ from editor import VideoEditor
 from subtitles import generate_srt, generate_ass, burn_subtitles, generate_srt_from_video, CAPTION_PRESETS
 from hooks import add_hook_to_video
 from translate import translate_video, get_supported_languages
-from thumbnail import (analyze_video_for_titles, refine_titles, generate_thumbnail,
-                       generate_youtube_description, extract_face_frames)
+if not _DESKTOP_MODE:
+    from thumbnail import (analyze_video_for_titles, refine_titles, generate_thumbnail,
+                           generate_youtube_description, extract_face_frames)
 
 class EditRequest(BaseModel):
     job_id: str
@@ -6983,280 +6959,13 @@ async def translate_clip(
         "new_video_url": f"/videos/{req.job_id}/{output_filename}"
     }
 
-class SocialPostRequest(BaseModel):
-    job_id: str
-    clip_index: int
-    api_key: Optional[str] = None  # BYOK; ignored for managed users
-    user_id: Optional[str] = None  # BYOK profile; ignored for managed users
-    platforms: List[str] # ["tiktok", "instagram", "youtube"]
-    # Optional overrides if frontend wants to edit them
-    title: Optional[str] = None
-    description: Optional[str] = None
-    scheduled_date: Optional[str] = None # ISO-8601 string
-    timezone: Optional[str] = "UTC"
-
 import httpx
 
 
-def _post_video_blocking(url, headers, data, file_path, filename, timeout):
-    """Multipart POST of a video to Upload-Post. Blocking: call it through
-    asyncio.to_thread from a request handler, never inline."""
-    with open(file_path, "rb") as f:
-        files = {"video": (filename, f.read(), "video/mp4")}
-    with httpx.Client(timeout=timeout) as client:
-        return client.post(url, headers=headers, data=data, files=files)
+# --- Deferred Thumbnail Studio Endpoints ---
+thumbnail_router = APIRouter()
 
-
-@app.post("/api/social/post")
-async def post_to_socials(req: SocialPostRequest, request: Request):
-    if req.job_id not in jobs:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    # Resolve the Upload-Post key + profile. For managed users the server key is
-    # used and their own profile is forced (body api_key / user_id are ignored).
-    upload_key, forced_profile = await resolve_upload_post(request, req.api_key)
-    if not upload_key:
-        raise HTTPException(status_code=400, detail="Missing Upload-Post API key")
-    post_user = resolve_post_profile(forced_profile, req.user_id)
-
-    job = jobs[req.job_id]
-    await _assert_job_owner(request, job)
-    if 'result' not in job or 'clips' not in job['result']:
-        raise HTTPException(status_code=400, detail="Job result not available")
-
-    try:
-        clip = job['result']['clips'][req.clip_index]
-        # Video URL is relative /videos/..., we need absolute file path
-        # clip['video_url'] is like "/videos/{job_id}/{filename}"
-        # We constructed it as: f"/videos/{job_id}/{clip_filename}"
-        # And file is at f"{OUTPUT_DIR}/{job_id}/{clip_filename}"
-        
-        filename = clip['video_url'].split('/')[-1]
-        file_path = os.path.join(OUTPUT_DIR, req.job_id, filename)
-        
-        if not os.path.exists(file_path):
-             raise HTTPException(status_code=404, detail=f"Video file not found: {file_path}")
-
-        # Construct parameters for Upload-Post API
-        # Fallbacks
-        final_title = req.title or clip.get('title', 'Viral Short')
-        final_description = req.description or clip.get('video_description_for_instagram') or clip.get('video_description_for_tiktok') or "Check this out!"
-        
-        # Prepare form data
-        url = "https://api.upload-post.com/api/upload"
-        headers = {
-            "Authorization": f"Apikey {upload_key}"
-        }
-
-        # Prepare data as dict (httpx handles lists for multiple values)
-        data_payload = {
-            "user": post_user,
-            "title": final_title,
-            "platform[]": req.platforms, # Pass list directly
-            "async_upload": "true"  # Enable async upload
-        }
-
-        # Add scheduling if present
-        if req.scheduled_date:
-            data_payload["scheduled_date"] = req.scheduled_date
-            if req.timezone:
-                data_payload["timezone"] = req.timezone
-        
-        # Add Platform specifics
-        if "tiktok" in req.platforms:
-             data_payload["tiktok_title"] = final_description
-             data_payload["post_mode"] = TIKTOK_POST_MODE
-             
-        if "instagram" in req.platforms:
-             data_payload["instagram_title"] = final_description
-             data_payload["media_type"] = "REELS"
-
-        if "youtube" in req.platforms:
-             yt_title = req.title or clip.get('video_title_for_youtube_short', final_title)
-             data_payload["youtube_title"] = yt_title
-             data_payload["youtube_description"] = final_description
-             data_payload["privacyStatus"] = "public"
-
-        # The upload is a blocking multipart POST of the whole clip (tens of
-        # seconds for TikTok+YouTube). Run inline, it froze the event loop:
-        # 23-sep-2026 19:47:48 UTC one post stalled every request, /health
-        # included, for 42 s and the uptime monitor paged "openshorts-api
-        # down". It runs in a worker thread so the API keeps answering.
-        print(f"📡 Sending to Upload-Post for platforms: {req.platforms}")
-        response = await asyncio.to_thread(
-            _post_video_blocking, url, headers, data_payload, file_path, filename, 120.0
-        )
-
-        if response.status_code not in [200, 201, 202]: # Added 201
-             print(f"❌ Upload-Post Error: {response.text}")
-             raise HTTPException(status_code=response.status_code, detail=f"Vendor API Error: {response.text}")
-
-        return response.json()
-
-    except Exception as e:
-        print(f"❌ Social Post Exception: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-@app.get("/api/social/user")
-async def get_social_user(request: Request):
-    """Proxy to fetch user profiles from Upload-Post.
-
-    BYOK: uses the caller's key and returns all profiles on that account.
-    Managed: uses the server key but returns ONLY the caller's own profile.
-    """
-    api_key, forced_profile = await resolve_upload_post(request, None)
-    if not api_key:
-         raise HTTPException(status_code=400, detail="Missing X-Upload-Post-Key header")
-
-    url = "https://api.upload-post.com/api/uploadposts/users"
-    print(f"🔍 Fetching User ID from: {url}")
-    headers = {"Authorization": f"Apikey {api_key}"}
-    
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        try:
-            resp = await client.get(url, headers=headers)
-            if resp.status_code != 200:
-                print(f"❌ Upload-Post User Fetch Error: {resp.text}")
-                raise HTTPException(status_code=resp.status_code, detail=f"Failed to fetch user: {resp.text}")
-            
-            data = resp.json()
-            # Never log the body: on the managed key it lists every profile
-            # on the account (usernames, redirect URLs), ~2 MB per call.
-            _n = len(data.get('profiles') or []) if isinstance(data, dict) else 0
-            print(f"🔍 Upload-Post users: {_n} profiles")
-            
-            user_id = None
-            # The structure is {'success': True, 'profiles': [{'username': '...'}, ...]}
-            profiles_list = []
-            if isinstance(data, dict):
-                 raw_profiles = data.get('profiles', [])
-                 if isinstance(raw_profiles, list):
-                     for p in raw_profiles:
-                         username = p.get('username')
-                         if username:
-                             # Determine connected platforms
-                             socials = p.get('social_accounts', {})
-                             connected = []
-                             # Check typical platforms
-                             for platform in ['tiktok', 'instagram', 'youtube']:
-                                 account_info = socials.get(platform)
-                                 # If it's a dict and typically has data, or just not empty string
-                                 if isinstance(account_info, dict):
-                                     connected.append(platform)
-                             
-                             profiles_list.append({
-                                 "username": username,
-                                 "connected": connected
-                             })
-            
-            # Managed users must only ever see their own profile.
-            if forced_profile is not None:
-                profiles_list = [p for p in profiles_list if p.get("username") == forced_profile]
-
-            if not profiles_list:
-                # Fallback if no profiles found
-                return {"profiles": [], "error": "No profiles found"}
-
-            return {"profiles": profiles_list}
-            
-            
-        except Exception as e:
-             raise HTTPException(status_code=500, detail=str(e))
-
-
-# --- Social scheduling helpers (Upload-Post) ---
-# Read-only mirrors of the posting flow above: managed users are locked to their
-# own profile (the body/query profile is ignored), BYOK callers bring their own
-# key and pick the profile with ?user=.
-
-# Separate bucket from _probe_times: analytics polling must not eat into the
-# metering-probe allowance, and vice versa. Protects the managed Upload-Post
-# key's vendor rate limits from a runaway polling loop.
-_analytics_times: dict = {}  # user_id -> [monotonic timestamps]
-ANALYTICS_PER_HOUR = 60
-
-
-def _check_analytics_rate(user_id):
-    now = time.monotonic()
-    times = _analytics_times.setdefault(str(user_id), [])
-    times[:] = [t for t in times if now - t < 3600]
-    if len(times) >= ANALYTICS_PER_HOUR:
-        raise HTTPException(status_code=429,
-                            detail="Too many analytics requests this hour. Please slow down.")
-    times.append(now)
-
-
-async def _social_analytics_auth(request: Request, byok_profile: Optional[str]):
-    api_key, forced_profile = await resolve_upload_post(request, None)
-    if not api_key:
-        if BILLING_ENABLED:
-            # Signed-in free user (or no auth at all): social posting is
-            # paid-only in cloud, so there are no posts to measure either.
-            raise payment_required("no_plan", "Social analytics needs an active OpenShorts plan.")
-        raise HTTPException(status_code=400, detail="Missing X-Upload-Post-Key header")
-    if forced_profile:
-        user = await _user_from_request(request)
-        if user:
-            _check_analytics_rate(user.id)
-    return api_key, resolve_post_profile(forced_profile, byok_profile)
-
-
-async def _upload_post_get(api_key: str, url: str, params: dict):
-    headers = {"Authorization": f"Apikey {api_key}"}
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        resp = await client.get(url, headers=headers, params=params)
-    if resp.status_code != 200:
-        raise HTTPException(status_code=resp.status_code, detail=f"Vendor API Error: {resp.text}")
-    return resp.json()
-
-
-async def _scheduled_posts_for(api_key: str, profile: str) -> list:
-    """The caller's pending scheduled posts.
-
-    Upload-Post's GET /uploadposts/schedule takes no profile filter and returns
-    everything the *account* has pending — with the managed key that is every
-    OpenShorts user's queue, so the filter below is what keeps one tenant from
-    seeing (or cancelling) another's. Same class of bug as the impressions
-    endpoint; do not "simplify" it away.
-    """
-    data = await _upload_post_get(
-        api_key, "https://api.upload-post.com/api/uploadposts/schedule", {})
-    rows = data.get("scheduled_posts") or data.get("data") or []
-    return [r for r in rows
-            if isinstance(r, dict) and r.get("profile_username") == profile]
-
-
-@app.get("/api/social/scheduled")
-async def social_scheduled(request: Request, user: Optional[str] = None):
-    """Pending scheduled posts for the caller's profile, soonest first."""
-    api_key, profile = await _social_analytics_auth(request, user)
-    rows = await _scheduled_posts_for(api_key, profile)
-    rows.sort(key=lambda r: r.get("scheduled_date") or "")
-    return {"profile_username": profile, "scheduled_posts": rows}
-
-
-@app.delete("/api/social/scheduled/{job_id}")
-async def social_cancel_scheduled(job_id: str, request: Request, user: Optional[str] = None):
-    """Cancel one pending scheduled post, if it belongs to the caller."""
-    api_key, profile = await _social_analytics_auth(request, user)
-    rows = await _scheduled_posts_for(api_key, profile)
-    if not any(r.get("job_id") == job_id for r in rows):
-        # 404 rather than 403: never confirm that someone else's job exists.
-        raise HTTPException(status_code=404, detail="Scheduled post not found")
-    headers = {"Authorization": f"Apikey {api_key}"}
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        resp = await client.delete(
-            f"https://api.upload-post.com/api/uploadposts/schedule/{job_id}",
-            headers=headers)
-    if resp.status_code not in (200, 202, 204):
-        raise HTTPException(status_code=resp.status_code,
-                            detail=f"Vendor API Error: {resp.text}")
-    return {"success": True, "job_id": job_id}
-
-
-# --- Thumbnail Studio Endpoints ---
-
-@app.post("/api/thumbnail/upload")
+@thumbnail_router.post("/api/thumbnail/upload")
 async def thumbnail_upload(
     request: Request,
     file: Optional[UploadFile] = File(None),
@@ -7353,7 +7062,7 @@ async def thumbnail_upload(
     return {"session_id": session_id}
 
 
-@app.post("/api/thumbnail/analyze")
+@thumbnail_router.post("/api/thumbnail/analyze")
 async def thumbnail_analyze(
     request: Request,
     file: Optional[UploadFile] = File(None),
@@ -7458,7 +7167,7 @@ class ThumbnailTitlesRequest(BaseModel):
     message: Optional[str] = None
     title: Optional[str] = None
 
-@app.post("/api/thumbnail/titles")
+@thumbnail_router.post("/api/thumbnail/titles")
 async def thumbnail_titles(
     req: ThumbnailTitlesRequest,
     request: Request,
@@ -7524,7 +7233,7 @@ async def thumbnail_titles(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/thumbnail/generate")
+@thumbnail_router.post("/api/thumbnail/generate")
 async def thumbnail_generate(
     request: Request,
     session_id: str = Form(...),
@@ -7633,7 +7342,7 @@ async def thumbnail_generate(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.get("/api/thumbnail/frames/{session_id}")
+@thumbnail_router.get("/api/thumbnail/frames/{session_id}")
 async def thumbnail_frames(session_id: str, request: Request):
     """Frames of the session's video with a large, sharp face, as candidates
     for the thumbnail's person reference. Computed once and cached."""
@@ -7670,7 +7379,7 @@ class ThumbnailDescribeRequest(BaseModel):
     session_id: str
     title: str
 
-@app.post("/api/thumbnail/describe")
+@thumbnail_router.post("/api/thumbnail/describe")
 async def thumbnail_describe(
     req: ThumbnailDescribeRequest,
     request: Request,
@@ -7707,7 +7416,7 @@ async def thumbnail_describe(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/thumbnail/publish")
+@thumbnail_router.post("/api/thumbnail/publish")
 async def thumbnail_publish(
     request: Request,
     background_tasks: BackgroundTasks,
@@ -7803,7 +7512,7 @@ async def thumbnail_publish(
     return {"publish_id": publish_id, "status": "uploading"}
 
 
-@app.get("/api/thumbnail/publish/status/{publish_id}")
+@thumbnail_router.get("/api/thumbnail/publish/status/{publish_id}")
 async def thumbnail_publish_status(publish_id: str, request: Request):
     """Poll the status of a background publish job (owner only in cloud mode)."""
     if publish_id not in publish_jobs:
@@ -7811,3 +7520,7 @@ async def thumbnail_publish_status(publish_id: str, request: Request):
     record = publish_jobs[publish_id]
     await _assert_job_owner(request, record)
     return {k: v for k, v in record.items() if k != "user_id"}
+
+
+if not _DESKTOP_MODE:
+    app.include_router(thumbnail_router)

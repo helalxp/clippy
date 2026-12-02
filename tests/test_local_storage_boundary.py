@@ -31,11 +31,13 @@ def test_backend_startup_respects_desktop_dotenv_boundary(tmp_path, desktop):
         "CLIPPY_LIBRARY_DIR": str(tmp_path / "library"),
     })
     probe = (
-        "import json, os, app; "
+        "import json, os, sys, app; "
         "print('BOUNDARY_RESULT=' + json.dumps({"
         "'aws': os.environ.get('AWS_ACCESS_KEY_ID'), "
         "'billing': app.BILLING_ENABLED, "
         "'mcp': '/mcp' in app.app.openapi()['paths'], "
+        "'thumbnail': '/api/thumbnail/upload' in app.app.openapi()['paths'], "
+        "'thumbnail_module': 'thumbnail' in sys.modules, "
         "'gemini': os.environ.get('GEMINI_API_KEY')}))"
     )
     result = subprocess.run([sys.executable, "-c", probe], cwd=tmp_path, env=env,
@@ -43,7 +45,7 @@ def test_backend_startup_respects_desktop_dotenv_boundary(tmp_path, desktop):
     line = next(line for line in result.stdout.splitlines() if line.startswith("BOUNDARY_RESULT="))
     values = json.loads(line.partition("=")[2])
     assert values == {"aws": None if desktop else "stale-hosted-key", "billing": False,
-                      "mcp": not desktop,
+                      "mcp": not desktop, "thumbnail": not desktop, "thumbnail_module": not desktop,
                       "gemini": "local-key"}
 
 
