@@ -1,18 +1,19 @@
-import os
-import boto3
+import json
 import logging
+import os
+import time as time_module
+
+import boto3
+from botocore.config import Config
+
 
 # Configure silent logging for boto3 and botocore
-logging.getLogger('boto3').setLevel(logging.CRITICAL)
-logging.getLogger('botocore').setLevel(logging.CRITICAL)
-logging.getLogger('s3transfer').setLevel(logging.CRITICAL)
+logging.getLogger("boto3").setLevel(logging.CRITICAL)
+logging.getLogger("botocore").setLevel(logging.CRITICAL)
+logging.getLogger("s3transfer").setLevel(logging.CRITICAL)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
-
-from botocore.config import Config
-import json
-import time as time_module
 
 CACHE_TTL_SECONDS = 300  # 5 minutes
 
