@@ -9,7 +9,7 @@ $renderDir = Join-Path $repoRoot "render-service"
 $remotionDir = Join-Path $repoRoot "remotion"
 $bgutilVersion = "1.3.2"
 $bgutilCommit = "7511309af023b09788dc8f2efc96cc3671291e6c"
-$bgutilSource = Join-Path $env:TEMP "clippy-bgutil-provider-$bgutilVersion"
+$bgutilSource = Join-Path $env:TEMP "clippy-bgutil-provider-$bgutilVersion-$([guid]::NewGuid().ToString('N'))"
 
 function Invoke-Checked([string]$File, [string[]]$Arguments, [string]$WorkingDirectory) {
     Push-Location $WorkingDirectory
@@ -55,7 +55,6 @@ New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 # Build the same bgutil script provider used by the Docker image. The Python
 # plugin is installed into the managed runtime from requirements.txt; this
 # Node script and its production dependencies are shipped beside the app.
-if (Test-Path $bgutilSource) { Remove-Item $bgutilSource -Recurse -Force }
 Write-Host "Preparing pinned bgutil YouTube proof-of-origin token provider $bgutilVersion..."
 & git clone --depth 1 --branch $bgutilVersion https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git $bgutilSource
 if ($LASTEXITCODE -ne 0) { throw "Could not clone bgutil provider $bgutilVersion." }
@@ -128,7 +127,11 @@ if ($compiledBgutilMain -notmatch '127\.0\.0\.1' -or
     $compiledBgutilMain -match '0\.0\.0\.0|host:\s*"::"') {
     throw "Compiled bgutil server is not restricted to the loopback interface."
 }
-Remove-Item $bgutilSource -Recurse -Force
+try {
+    Remove-Item -LiteralPath $bgutilSource -Recurse -Force -ErrorAction Stop
+} catch {
+    Write-Warning "Could not remove temporary bgutil checkout at ${bgutilSource}: $_"
+}
 
 # Exclude the deferred agent transport from the managed desktop payload.
 $deferredPythonModules = @('mcp_server.py', 'mcp_stdio.py', 'mcp_ui.py')
