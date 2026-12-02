@@ -48,7 +48,7 @@ This ledger governs sequencing and evidence. It is not blanket permission to del
 |---|---|---|---|
 | 0 | Current GitHub baseline and repository map | COMPLETE | Remote baseline, product decisions and protected architecture boundaries recorded |
 | 1 | Architecture contracts, licensing, provenance and hosted-service retirement preflight | IN PROGRESS | Current source contracts and compliance evidence documented; owner decisions and unresolved risks explicitly recorded |
-| 2 | Local backend extraction and contract tests | NOT STARTED | Desktop mode cannot enter hosted mode through stale environment; local APIs and security contracts are proven independent |
+| 2 | Local backend extraction and contract tests | IN PROGRESS | Desktop mode cannot enter hosted mode through stale environment; local APIs and security contracts are proven independent |
 | 3 | Remove hosted SaaS and cloud-only infrastructure | BLOCKED BY PHASE 2 | Cloud routes, imports, callers and dependencies disconnected; local workflows pass focused regression checks |
 | 4 | Remove Docker and Docker-dependent development paths | NOT STARTED | Native Windows build/dev/test path works without Docker references |
 | 5 | Engineering untangling, analytics, dependencies and environment cleanup | NOT STARTED | Dead code and dependencies removed only with reference evidence; no analytics/telemetry remains |
@@ -142,3 +142,20 @@ Phase 1 can close with documented, owner-accepted open risks, provided no unreso
 ### Readiness statement
 
 The source-level audit is sufficiently complete to begin Phase 2 on this fresh branch. This is readiness to start repository cleanup, not commercial-release clearance. The GPL/AGPL and Remotion questions, complete runtime SBOM, native DLL/CUDA inventory, model/font provenance and external hosted-service state remain explicit gates before distribution or any external infrastructure shutdown.
+
+
+### Phase 2 implementation log (2026-12-02)
+
+**Completed on `cleanup/fresh-start-mainline`:**
+
+- Removed the implicit `upload_job_artifacts` background task from successful local/self-host generation. The helper uploaded generated MP4 clips and JSON metadata to AWS S3 without a user-facing opt-in.
+- Removed the now-unreferenced `upload_job_artifacts` and `upload_file_to_s3` implementation from `s3_uploader.py`.
+- Removed the legacy S3 clips gallery reader (`list_all_clips`, its presigned-URL helper and cache) and the commented-out `/api/gallery/clips` route. Repository-wide references showed no active callers; the only route reference was commented code.
+- Preserved the S3 helpers still called by the deferred SaaS Shorts/UGC routes. They are not considered dead until those routes and frontend callers are isolated in the deferred-feature phase.
+- Made desktop billing mode explicitly local in both the Tauri supervisor environment and Python startup, before imported modules can load a stale `.env` value.
+- Made the shared S3 client factory return no client in managed desktop mode, even if ambient AWS credentials are present. This protects remaining deferred UGC paths from reaching S3 in the desktop runtime.
+- Added focused AST and behavior-contract tests for removal of the implicit archive, the now-dead helper chain, desktop billing precedence and the desktop S3 guard.
+
+**Not yet validated:** These changes were committed through the GitHub connector. The focused Python test file has not been executed in a local runtime in this session. Run it in CI or the normal development environment before treating Phase 2 as complete.
+
+**Retained deliberately:** `s3_uploader.py` remains for now because active SaaS Shorts/UGC routes still call its actor and video gallery functions. Removing that module before isolating the deferred feature would break those routes and obscure the true dependency boundary.
