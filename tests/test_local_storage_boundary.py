@@ -65,6 +65,10 @@ def test_orphaned_s3_job_archive_helpers_are_removed():
     assert "upload_file_to_s3" not in defined
     assert "list_all_clips" not in defined
     assert "generate_presigned_url" not in defined
+    assert not any(
+        isinstance(node, ast.ImportFrom) and node.module == "dotenv"
+        for node in ast.walk(s3_tree)
+    )
 
 
 def test_desktop_mode_disables_s3_even_with_ambient_credentials(monkeypatch):
