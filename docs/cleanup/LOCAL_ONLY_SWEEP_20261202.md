@@ -62,3 +62,7 @@ Removed the retired cloud quota offer, metering, rate limiter and upsell-email i
 ## Orphaned hosted callbacks
 
 Removed the hosted account-erasure disk callback and the hosted upgrade/unwatermark callback, along with their callback-only tests. These callbacks had no remaining production callers after hosted startup was removed. Local media guards, Library and watermark behavior remain tested. Focused tests: 78 passed, 4 skipped. Backend suite: 1,457 passed, 32 skipped, one warning; MCP stdio excluded. Hosted cloud source and other billing branches remain; this is not a complete removal, and no installer was rebuilt.
+
+## Hosted job callbacks
+
+Removed unreachable hosted R2 archive/edit callbacks, Autopilot completion, managed completion emails and alerts, and hosted reservation settlement from the job lifecycle. Local Library archiving, job retry, standalone webhook handling and proxy accounting remain. Removed or adjusted tests specific to deleted hosted callbacks while retaining local retry and Library coverage. Focused tests: 63 passed. Backend suite: 1,453 passed, 32 skipped, one warning; MCP stdio excluded. The lower count includes removed hosted-only tests. Hosted cloud source and billing branches still remain, and no installer was rebuilt.

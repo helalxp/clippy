@@ -1968,24 +1968,8 @@ async def run_job_wrapper(job_id):
                 "The Clippy generation job failed. The approved candidate is safe to retry."
                 if final_status == "failed" else None,
             )
-        # Settle the minute reservation (managed jobs only): commit on success,
-        # release otherwise so the minutes go back to the user.
-        await _settle_reservation(job_id, job)
-        # Archive the completed clips to the user's durable R2 library (history).
-        await _archive_managed_job(job_id)
-        # Autopilot bookkeeping + autopublish (before the generic clips-ready
-        # email, which it replaces for its own jobs).
-        await _autopilot_job_finished(job_id, job)
-        # Fire the caller's webhook (after archive, so durable links exist).
         await _notify_job_webhook(job_id)
-        # Operational alerting for managed jobs (proxy out of credits / failures).
-        await _record_job_alert(job_id)
-        # Accumulate proxy bandwidth for the monthly cost alert.
         await _track_proxy_usage(job_id)
-        # Tell the owner their clips are ready (managed jobs, once per job).
-        await _notify_clips_ready(job_id)
-        # Telegram pulse for high-signal activity (first clip / paid user).
-        await _notify_clip_activity(job_id)
         # Always release semaphore and mark queue task done
         _running_jobs.discard(job_id)
         concurrency_semaphore.release()
@@ -2066,118 +2050,14 @@ def _schedule_auto_retry(job_id, job):
     asyncio.create_task(_later())
 
 
-async def _archive_managed_job(job_id):
-    if not BILLING_ENABLED:
-        return
-    job = jobs.get(job_id) or {}
-    if not job.get('user_id') or job.get('status') != 'completed':
-        return
-    clips = (job.get('result') or {}).get('clips') or []
-    if not clips:
-        return
-    try:
-        await cloud.videos.archive_job(job['user_id'], job_id, clips, job['output_dir'])
-    except Exception as e:
-        print(f"⚠️  R2 archive error for {job_id}: {e}")
 
 
-def _archive_clip_edit_bg(job_id: str, clip_index: int, filename: str):
-    """Fire-and-forget R2 re-archive of an edited clip (managed jobs only).
-
-    Keeps the user's durable library (history/projects) pointing at the current
-    version of each clip without blocking the edit response."""
-    if not BILLING_ENABLED:
-        return
-    user_id = (jobs.get(job_id) or {}).get('user_id')
-    if not user_id:
-        return
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
-
-    async def _run():
-        try:
-            await cloud.videos.archive_clip_edit(user_id, job_id, clip_index, output_dir, filename)
-        except Exception as e:
-            print(f"⚠️  R2 edit archive error for {job_id}: {e}")
-
-    asyncio.create_task(_run())
 
 
-async def _autopilot_job_finished(job_id, job):
-    if not BILLING_ENABLED or not job or not job.get('user_id'):
-        return
-    try:
-        reason = None
-        if job.get('status') != 'completed':
-            reason = _alerts._classify_failure(_job_error_text(job.get('logs', [])))
-        await cloud.autopilot.on_job_finished(job_id, job, reason)
-    except Exception as e:
-        print(f"⚠️  Autopilot completion error for {job_id}: {e}")
 
 
-async def _notify_clips_ready(job_id):
-    """Email the owner when their clips finish — processing takes minutes, so
-    this lets them close the tab. Once per job (email_sent flag). Jobs sent
-    with an API key skip it: the caller polls or gets the webhook, and a
-    script running daily would mail its owner on every run."""
-    if not BILLING_ENABLED:
-        return
-    job = jobs.get(job_id) or {}
-    if not job.get('user_id') or job.get('status') != 'completed' or job.get('email_sent'):
-        return
-    if job.get('via_api_key'):
-        return
-    clips = (job.get('result') or {}).get('clips') or []
-    if not clips:
-        return
-    job['email_sent'] = True
-    try:
-        from cloud.database import session as cloud_session
-        from cloud.models import User
-        from cloud.emails import send_clips_ready_email
-        async with cloud_session() as s:
-            user = await s.get(User, job['user_id'])
-        if not user or not user.email:
-            return
-        title = clips[0].get('video_title_for_youtube_short') or clips[0].get('title') or "Your video"
-        # #app opens the app itself. The bare frontend URL showed the marketing
-        # landing to anyone whose browser had not already set the skip flag,
-        # which is the wrong page for someone clicking "View my clips".
-        await send_clips_ready_email(user.email, title, len(clips),
-                                     f"{_cloud_config.settings.frontend_url}/#app")
-    except Exception as e:
-        print(f"⚠️  Clips-ready email error for {job_id}: {e}")
 
 
-async def _notify_clip_activity(job_id):
-    """Telegram pulse when a PAID user's clips are created. Free-tier activity
-    (including first clips) is deliberately silent: at current signup volume it
-    drowned the ops channel without being actionable.
-    Telegram-only (best effort, no email)."""
-    if not BILLING_ENABLED:
-        return
-    job = jobs.get(job_id) or {}
-    if not job.get('user_id') or job.get('status') != 'completed':
-        return
-    clips = (job.get('result') or {}).get('clips') or []
-    if not clips:
-        return
-    try:
-        from cloud.database import session as cloud_session
-        from cloud.models import User
-        from cloud import metering
-        async with cloud_session() as s:
-            user = await s.get(User, job['user_id'])
-            if not user:
-                return
-            sub = await metering._active_subscription(s, user.id)
-        if sub is None:
-            return
-        title = clips[0].get('video_title_for_youtube_short') or clips[0].get('title') or "video"
-        n = len(clips)
-        await _alerts.send_telegram(
-            f"🎬 Clips created\n{user.email} ({sub.plan}) — “{title}” ({n} clip{'s' if n != 1 else ''})")
-    except Exception as e:
-        print(f"⚠️  Clip-activity notify error for {job_id}: {e}")
 
 
 # Markers that identify a line as an actual error rather than progress noise.
@@ -2219,18 +2099,6 @@ def _job_error_text(logs) -> str:
     return " ".join(hits[-6:])
 
 
-async def _record_job_alert(job_id):
-    if not BILLING_ENABLED:
-        return
-    job = jobs.get(job_id) or {}
-    if not job.get('user_id'):
-        return  # only track managed jobs
-    ok = job.get('status') == 'completed'
-    err = "" if ok else _job_error_text(job.get('logs', []))
-    try:
-        await _alerts.record_job_outcome(ok, err)
-    except Exception as e:
-        print(f"⚠️  Alert recording error for {job_id}: {e}")
 
 
 # --- Job completion webhooks --------------------------------------------------
@@ -2332,20 +2200,6 @@ async def _notify_job_webhook(job_id):
     asyncio.create_task(_deliver_webhook(url, body, job.get('webhook_secret')))
 
 
-async def _settle_reservation(job_id, job=None):
-    if not BILLING_ENABLED:
-        return
-    job = job if job is not None else (jobs.get(job_id) or {})
-    reservation_id = job.get('reservation_id')
-    if not reservation_id:
-        return
-    try:
-        if job.get('status') == 'completed':
-            await cloud.metering.commit_reservation(reservation_id)
-        else:
-            await cloud.metering.release_reservation(reservation_id)
-    except Exception as e:
-        print(f"⚠️  Reservation settle error for {job_id}: {e}")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -2858,8 +2712,7 @@ async def run_job(job_id, job_data):
                 rendered, missing = _clips_actually_rendered(
                     job_id, output_dir, base_name, clips)
                 if not rendered:
-                    # Nothing to hand over: fail the job so _settle_reservation
-                    # releases the minutes instead of committing them.
+                    # Nothing to hand over: fail the job.
                     jobs[job_id]['status'] = 'failed'
                     jobs[job_id]['logs'].append(
                         "No clips could be rendered from this video.")
@@ -4780,7 +4633,6 @@ async def edit_clip(
         except Exception as e:
             print(f"⚠️ Failed to update metadata.json: {e}")
 
-        _archive_clip_edit_bg(req.job_id, req.clip_index, edited_filename)
 
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
@@ -5204,7 +5056,6 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
         if req.clip_index < len(mem_clips):
             mem_clips[req.clip_index].update(updates)
 
-        _archive_clip_edit_bg(req.job_id, req.clip_index, served_name)
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
         return {
@@ -5541,7 +5392,6 @@ async def set_clip_background(req: ClipBackgroundRequest, request: Request):
         json.dump(data, f, indent=2)
     mem_clips = (job.get("result") or {}).get("clips") or []
     if req.clip_index < len(mem_clips): mem_clips[req.clip_index].update(updates)
-    _archive_clip_edit_bg(req.job_id, req.clip_index, served_name)
     return {"video_url": updates["video_url"], "background": updates["background"]}
 
 
@@ -5787,7 +5637,6 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
         if req.clip_index < len(mem_clips):
             mem_clips[req.clip_index].update(updates)
 
-        _archive_clip_edit_bg(req.job_id, req.clip_index, served_name)
         if reservation_id:
             await _metering.commit_reservation(reservation_id)
         # The cut is untouched, but the response mirrors /rerender's shape
@@ -6200,7 +6049,6 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
         print(f"⚠️ Failed to update metadata.json: {e}")
         # Non-critical, but good for persistence
 
-    _archive_clip_edit_bg(req.job_id, req.clip_index, output_filename)
 
     return {
         "success": True,
@@ -6265,7 +6113,6 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
     except Exception as e:
         print(f"⚠️ Failed to update metadata.json: {e}")
 
-    _archive_clip_edit_bg(req.job_id, req.clip_index, filename)
     return {"success": True, "new_video_url": new_url}
 
 
@@ -6413,7 +6260,6 @@ async def add_hook(req: HookRequest, request: Request):
     except Exception as e:
         print(f"⚠️ Failed to update metadata.json: {e}")
 
-    _archive_clip_edit_bg(req.job_id, req.clip_index, output_filename)
 
     return {
         "success": True,
@@ -6523,7 +6369,6 @@ async def translate_clip(
     except Exception as e:
         print(f"⚠️ Failed to update metadata.json: {e}")
 
-    _archive_clip_edit_bg(req.job_id, req.clip_index, output_filename)
 
     return {
         "success": True,
