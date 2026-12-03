@@ -25,7 +25,7 @@ def test_prompt_lists_only_frames_sent_to_gemini():
 def reference(monkeypatch):
     monkeypatch.setattr("template_system.interpretation._load_interpretation_frames", lambda *args, **kwargs: [SimpleNamespace(asset_id="reference_frame_001", timestamp_ms=1000, image_bytes=b"png", media_type="image/png")])
     monkeypatch.setattr(GeminiReferenceAnalyzer, "_prompt", staticmethod(lambda *args: "reference prompt"))
-    return SimpleNamespace(samples=(SimpleNamespace(timestamp_ms=1000),), to_template_parts=lambda: (None, []))
+    return SimpleNamespace(samples=(SimpleNamespace(timestamp_ms=1000),), to_template_parts=lambda: (None, []), scene_boundaries_seconds=())
 
 
 def test_analysis_uses_separate_contracts_and_combines_evidence(reference):
@@ -139,8 +139,8 @@ def test_inline_payload_remains_below_gemini_wire_limit(reference, monkeypatch):
     ), "client_args": {"trust_env": False}, "async_client_args": {"trust_env": False}}) as client:
         report = GeminiReferenceAnalyzer(client=client, consent_confirmed=True).analyze(reference, "unused")
     assert report.summary == "Centered layout"
-    assert len(evidence_sets) == 3 and evidence_sets[0] == evidence_sets[1] == evidence_sets[2]
-    assert 2 <= len(evidence_sets[0]) < len(frames)
+    assert [len(batch) for batch in evidence_sets] == [4, 8, 8]
+    assert evidence_sets[0] != evidence_sets[1]
     assert "reference_frame_000" in evidence_sets[0][0]
     assert "reference_frame_023" in evidence_sets[0][-1]
 

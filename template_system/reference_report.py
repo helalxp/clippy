@@ -7,9 +7,10 @@ pixel-perfect measurements or exact font identification.
 """
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic_core import PydanticCustomError
 
 
 Confidence = Literal["high", "medium", "low", "uncertain"]
@@ -34,7 +35,7 @@ class NormalizedBox(ReportModel):
     @model_validator(mode="after")
     def fits_frame(self) -> "NormalizedBox":
         if self.x + self.width > 1.001 or self.y + self.height > 1.001:
-            raise ValueError("normalized box must fit inside the source frame")
+            raise PydanticCustomError("normalized_box_overflow", "normalized box must fit inside the source frame")
         return self
 
 
@@ -49,8 +50,10 @@ class TypographyObservation(ReportModel):
     weight: str | None = Field(default=None, max_length=40)
     style: Literal["normal", "italic", "oblique", "unknown"] = "unknown"
     size_ratio: float | None = Field(default=None, ge=0.000001, le=0.3)
+    letter_spacing: Literal["tight", "normal", "wide", "unknown"] = "unknown"
     fill_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     highlight_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
+    accent_colors: list[Annotated[str, Field(pattern=r"^#[0-9A-Fa-f]{6}$")]] = Field(default_factory=list, max_length=8)
     outline_color: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
     outline_strength: Literal["none", "thin", "medium", "heavy", "unknown"] = "unknown"
     shadow: Literal["none", "subtle", "strong", "unknown"] = "unknown"

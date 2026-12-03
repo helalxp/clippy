@@ -3393,6 +3393,22 @@ async def update_template_analysis_review(
 
 
 
+class TemplateAnalysisLayoutRequest(BaseModel):
+    composition_id: str = Field(min_length=1, max_length=80)
+
+
+@app.patch("/api/template-analysis/jobs/{job_id}/layout")
+async def choose_template_analysis_layout(job_id: str, request: TemplateAnalysisLayoutRequest):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    try:
+        return {"review": _template_analysis_store().choose_composition(job_id, request.composition_id)}
+    except (FileNotFoundError, KeyError):
+        raise HTTPException(status_code=404, detail="The requested analysis or layout was not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 class TemplateAnalysisDraftRequest(BaseModel):
     class Config:
         extra = "forbid"
@@ -3482,6 +3498,27 @@ async def get_template_system_compatibility(template_id: str):
         "revision": document.revision,
         "reports": reports,
     }
+
+
+@app.post("/api/template-analysis/jobs/{job_id}/retry-ai", status_code=202)
+async def retry_template_analysis_ai(job_id: str, request: Request):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    api_key = await resolve_gemini(request)
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Save your Gemini API key in Settings before retrying.")
+    active = _TEMPLATE_ANALYSIS_TASKS.get(job_id)
+    if active is not None and not active.done():
+        raise HTTPException(status_code=409, detail="This analysis is already running.")
+    store = _template_analysis_store()
+    try:
+        job = store.queue_ai_retry(job_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Template analysis job not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _schedule_template_analysis_job(job_id, api_key)
+    return {"job": _public_template_analysis_job(store, job, include_report=True)}
 
 
 @app.post("/api/template-analysis/jobs/{job_id}/cancel")

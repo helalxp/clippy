@@ -184,7 +184,7 @@ class AnalysisJobStore:
     def update(self, job_id: str, **changes: Any) -> dict[str, Any]:
         allowed = {
             "status", "stage", "progress", "cancel_requested", "ai_status",
-            "ai_error", "error", "completed_at",
+            "ai_error", "error", "completed_at", "retry_ai_only",
         }
         if set(changes) - allowed:
             raise ValueError("unsupported template analysis job field")
@@ -311,6 +311,27 @@ class AnalysisJobStore:
             self._atomic_json(path, validated.model_dump(mode="json"))
             return validated.model_dump(mode="json")
 
+    def choose_composition(self, job_id: str, composition_id: str) -> dict[str, Any]:
+        """Save an explicit layout choice without rejecting other measured layouts."""
+        from .reviews import ReviewDocument
+
+        directory = self._job_dir(job_id)
+        with self._lock(str(directory)), self._lock(str(self._manifest_path(job_id))):
+            if self.get(job_id).get("status") in {"queued", "running"}:
+                raise ValueError("Wait for the analysis before choosing a layout.")
+            report = self.get_report(job_id) or {}
+            choices = ((report.get("ai_report") or {}).get("compositions") or [])
+            if not any(choice["id"] == composition_id for choice in choices):
+                raise KeyError("This layout is no longer in the analysis.")
+            payload = self.get_review(job_id)
+            if any(x["target_type"] == "compositions" and x["target_id"] == composition_id
+                   and x["decision"] == "rejected" for x in payload["items"]):
+                raise ValueError("This layout was rejected in Evidence.")
+            payload.update(preferred_composition_id=composition_id, updated_at=_now())
+            document = ReviewDocument.model_validate(payload).model_dump(mode="json")
+            self._atomic_json(directory / "review.json", document)
+            return document
+
     def list(self) -> list[dict[str, Any]]:
         jobs: list[dict[str, Any]] = []
         for directory in self.jobs_root.iterdir():
@@ -345,6 +366,22 @@ class AnalysisJobStore:
             if payload.get("status") not in {"completed", "partial", "failed", "cancelled"}:
                 raise ValueError("analysis jobs can only be deleted after they reach a terminal state")
             shutil.rmtree(directory)
+
+    def queue_ai_retry(self, job_id: str) -> dict[str, Any]:
+        """Queue a retry on the same report, without changing its saved evidence."""
+        with self._lock(str(self._manifest_path(job_id))):
+            job = self.get(job_id)
+            if not job.get("gemini_consent"):
+                raise ValueError("This report was not authorized for Gemini analysis.")
+            if (job.get("status") not in {"partial", "cancelled"}
+                or job.get("ai_status") not in {"failed", "partial", "cancelled"}):
+                raise ValueError("Only an incomplete AI analysis can be retried.")
+            report = self.get_report(job_id)
+            if not report or not report.get("deterministic", {}).get("samples"):
+                raise ValueError("No saved local analysis is available to retry.")
+            return self.update(job_id, status="queued", stage="queued", progress=85,
+                               retry_ai_only=True, cancel_requested=False,
+                               ai_status="pending", ai_error=None, error=None, completed_at=None)
 
     def request_cancel(self, job_id: str) -> dict[str, Any]:
         """Set cancellation under the same lock used by terminal finalization."""
@@ -400,11 +437,12 @@ class AnalysisJobStore:
                 ai_error = "Cancellation was requested while the analysis job was finalizing."
                 final_report["ai_status"] = "cancelled"
                 final_report["ai_error"] = ai_error
-                final_report["ai_report"] = None
+                if not payload.get("retry_ai_only"):
+                    final_report["ai_report"] = None
             else:
                 final_report["ai_status"] = ai_status
                 final_report["ai_error"] = ai_error
-                if ai_status not in {"complete", "partial"}:
+                if ai_status not in {"complete", "partial"} and not payload.get("retry_ai_only"):
                     final_report["ai_report"] = None
 
             report_path = self._job_dir(job_id) / "report.json"
@@ -415,6 +453,7 @@ class AnalysisJobStore:
             payload.update(
                 status=status,
                 stage="cancelled" if status == "cancelled" else "complete",
+                retry_ai_only=False,
                 progress=100,
                 ai_status=ai_status,
                 ai_error=ai_error,
@@ -440,7 +479,8 @@ class AnalysisJobStore:
                 if report is not None:
                     report["ai_status"] = "cancelled"
                     report["ai_error"] = "The job was cancelled before the previous Clippy session shut down."
-                    report["ai_report"] = None
+                    if not item.get("retry_ai_only"):
+                        report["ai_report"] = None
                     self.save_report(item["id"], report)
                 self.update(
                     item["id"],
@@ -470,6 +510,9 @@ def execute_reference_analysis_job(
     from .analysis import analyze_reference_video
 
     item = store.get(job_id)
+    if item.get("retry_ai_only"):
+        _execute_ai_retry(store, job_id, analyzer_factory=analyzer_factory)
+        return
     if item.get("cancel_requested"):
         store.update(
             job_id,
@@ -555,6 +598,16 @@ def execute_reference_analysis_job(
             ),
         }
 
+        try:
+            from .layout_measurement import horizontal_boundary
+
+            boundary = horizontal_boundary(getattr(analysis_result, "samples", ()), evidence_dir)
+            if boundary is not None:
+                deterministic["horizontal_boundary"] = boundary
+        except (OSError, ValueError, ImportError):
+            # The optional measurement must not fail otherwise useful analysis.
+            logger.warning("Local layout measurement unavailable: job_id=%s", job_id, exc_info=True)
+
         ai_status = "pending" if item.get("gemini_consent") else "not_consented"
         ai_error = None
         report = {
@@ -609,6 +662,7 @@ def execute_reference_analysis_job(
             except GeminiReferenceAnalysisError as exc:
                 logger.warning("Gemini reference interpretation incomplete: job_id=%s", job_id, exc_info=True)
                 ai_status = "failed"
+                report["ai_completed_passes"] = list(exc.completed_passes)
                 if exc.partial_report is not None:
                     ai_report = exc.partial_report.model_dump(mode="json")
                     ai_status = "partial"
@@ -647,3 +701,89 @@ def execute_reference_analysis_job(
             error=f"{type(exc).__name__}: {str(exc)[:1500]}",
             completed_at=_now(),
         )
+
+
+def _saved_local_result(store: AnalysisJobStore, job_id: str, local: dict):
+    """Recreate the provider input from the same persisted frames, never reprobe."""
+    from .analysis import FrameSample, MediaProbe, ReferenceAnalysisResult
+    from .visuals import ColorShare, FrameVisualMeasurement
+
+    facts = dict(local["technical"])
+    facts["source_fingerprint"] = facts["source_fingerprint"].removeprefix("sha256:")
+    facts["other_stream_types"] = tuple(facts.get("other_stream_types", ()))
+    samples = []
+    for index, asset in enumerate(local["samples"], 1):
+        asset_id = asset["asset_id"]
+        if asset_id != f"reference_frame_{index:03d}":
+            raise ValueError("saved evidence frame IDs are not sequential")
+        path = store.evidence_path(job_id, asset_id)
+        samples.append(FrameSample(timestamp_ms=asset["timestamp_ms"], relative_path=path.name,
+                                   sha256=asset["sha256"], size_bytes=asset["size_bytes"],
+                                   width=asset["width"], height=asset["height"]))
+    measurements = tuple(
+        FrameVisualMeasurement(**{**row, "dominant_colors": tuple(ColorShare(**color)
+                                                                 for color in row["dominant_colors"])})
+        for row in local.get("visual_measurements", ())
+    )
+    return ReferenceAnalysisResult(
+        probe=MediaProbe(**facts), samples=tuple(samples),
+        scene_boundaries_seconds=tuple(local.get("scene_boundaries_seconds", ())),
+        coverage=local["coverage"], limitations=tuple(local["limitations"]),
+        status=local["status"], visual_measurements=measurements,
+    )
+
+
+def _execute_ai_retry(store: AnalysisJobStore, job_id: str, *, analyzer_factory=None) -> None:
+    report = store.get_report(job_id)
+    if not report:
+        raise ValueError("saved local analysis is unavailable")
+    prior = report.get("ai_report") or None
+    completed = report.get("ai_completed_passes")
+    if completed is None and prior:
+        # Legacy reports predate checkpoints. Only trust an explicitly named
+        # failed pass, from the earlier sequential provider implementation.
+        note = report.get("ai_error") or ""
+        completed = []
+        for label in ("composition and palette", "text and graphics", "motion and timing"):
+            if label in note and "could not verify" not in note and "No " not in note:
+                labels = ("composition and palette", "text and graphics", "motion and timing")
+                completed = list(labels[:labels.index(label)])
+                break
+
+    review = store.get_review(job_id)
+    if prior and (review.get("preferred_composition_id") or any(
+        row.get("target_type") == "compositions" for row in review["items"]
+    )):
+        completed = set(completed or ()) | {"composition and palette"}
+
+    cancelled = lambda: store.is_cancel_requested(job_id)
+    store.update(job_id, status="running", stage="gemini_interpretation", progress=88, ai_status="running")
+    ai_status, error = "complete", None
+    try:
+        if cancelled():
+            raise ReferenceAnalysisCancelled("cancelled before Gemini retry")
+        result = _saved_local_result(store, job_id, report["deterministic"])
+        factory = analyzer_factory or GeminiReferenceAnalyzer
+        analyzer = factory(consent_confirmed=True)
+        output = analyzer.analyze(result, str(store._job_dir(job_id) / "evidence"),
+                                  cancel_check=cancelled, resume_report=prior,
+                                  completed_passes=completed or ())
+        report["ai_report"] = output.model_dump(mode="json")
+        report.pop("ai_completed_passes", None)
+    except ReferenceAnalysisCancelled:
+        store.finish(job_id, report, status="cancelled", ai_status="cancelled",
+                     ai_error="The AI retry was cancelled. Previous results were kept.")
+        return
+    except GeminiReferenceAnalysisError as exc:
+        logger.warning("Gemini-only retry incomplete: job_id=%s", job_id, exc_info=True)
+        if exc.partial_report is not None:
+            report["ai_report"] = exc.partial_report.model_dump(mode="json")
+            report["ai_completed_passes"] = list(exc.completed_passes)
+        ai_status = "partial" if report.get("ai_report") else "failed"
+        error = str(exc)[:1000]
+    except Exception:
+        logger.exception("Gemini-only retry could not reuse saved evidence: job_id=%s", job_id)
+        ai_status = "partial" if report.get("ai_report") else "failed"
+        error = "Clippy could not reuse the saved evidence. See backend.log for details."
+    store.finish(job_id, report, status="completed" if ai_status == "complete" else "partial",
+                 ai_status=ai_status, ai_error=error)

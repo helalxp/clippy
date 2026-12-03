@@ -287,6 +287,7 @@ def test_gemini_wire_schema_omits_unsupported_additional_properties():
         if isinstance(value, dict):
             assert "additionalProperties" not in value
             assert "additional_properties" not in value
+            assert not {"minItems", "maxItems", "min_items", "max_items", "minimum", "maximum", "pattern"} & value.keys()
             for child in value.values():
                 assert_supported(child)
         elif isinstance(value, list):
@@ -296,3 +297,5 @@ def test_gemini_wire_schema_omits_unsupported_additional_properties():
     assert_supported(wire["responseSchema"])
     with pytest.raises(ValidationError):
         ReferenceStyleReport.model_validate({"unexpected": True})
+    with pytest.raises(ValidationError):
+        ReferenceStyleReport.model_validate({"schema_version": 2})

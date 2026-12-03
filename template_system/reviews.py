@@ -246,6 +246,7 @@ class ReviewDocument(BaseModel):
     job_id: str = Field(pattern=r"^tjob_[a-f0-9]{32}$")
     updated_at: datetime | None = None
     items: list[ReviewItem] = Field(default_factory=list, max_length=1024)
+    preferred_composition_id: str | None = Field(default=None, min_length=1, max_length=80)
 
     @field_validator("updated_at")
     @classmethod

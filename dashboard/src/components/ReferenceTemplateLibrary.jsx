@@ -6,6 +6,8 @@ import {
 import { apiFetch, apiJson } from '../lib/api';
 import { getApiUrl } from '../config';
 import TemplateFindingCorrectionEditor from './TemplateFindingCorrectionEditor';
+import TemplateStyleCard from './TemplateStyleCard';
+import { applyLocalBoundary } from '../lib/templateStyleSummary';
 
 const VIDEO_ACCEPT = 'video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo,.mp4,.mov,.mkv,.webm,.m4v,.avi';
 
@@ -213,8 +215,10 @@ export default function ReferenceTemplateLibrary() {
   const [category, setCategory] = useState('');
   const [rightsConfirmed, setRightsConfirmed] = useState(false);
   const [geminiConsent, setGeminiConsent] = useState(false);
+  const [retryingAi, setRetryingAi] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState(null);
+  const [showEvidence, setShowEvidence] = useState(false);
   const [selectedJobDetail, setSelectedJobDetail] = useState(null);
   const [reviewBusyKey, setReviewBusyKey] = useState('');
   const [savedTemplates, setSavedTemplates] = useState([]);
@@ -295,8 +299,8 @@ export default function ReferenceTemplateLibrary() {
     [selectedJob?.review],
   );
   const visual = useMemo(
-    () => applyReviewCorrections(rawVisual, reviewByKey),
-    [rawVisual, reviewByKey],
+    () => applyReviewCorrections(applyLocalBoundary(rawVisual, deterministic?.horizontal_boundary), reviewByKey),
+    [rawVisual, deterministic?.horizontal_boundary, reviewByKey],
   );
   const acceptedReviewCount = (selectedJob?.review?.items || []).filter((item) => item.decision === 'accepted').length;
   const sampleById = useMemo(
@@ -353,6 +357,44 @@ export default function ReferenceTemplateLibrary() {
       setError(templateRequestError('uploading the reference video', e, 'Could not start reference analysis.'));
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const chooseLayout = async (compositionId) => {
+    if (!selectedJobId || reviewBusyKey) return;
+    const jobId = selectedJobId;
+    setReviewBusyKey('choose-layout');
+    setError('');
+    try {
+      const response = await apiJson('/api/template-analysis/jobs/' + jobId + '/layout', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ composition_id: compositionId }),
+      });
+      setSelectedJobDetail((detail) => detail?.id === jobId ? { ...detail, review: response.review } : detail);
+    } catch (e) {
+      setError(templateRequestError('saving the layout choice', e, 'Could not save layout choice.'));
+    } finally {
+      setReviewBusyKey('');
+    }
+  };
+
+  const retryAi = async () => {
+    if (!selectedJobId || retryingAi) return;
+    const jobId = selectedJobId;
+    setRetryingAi(true);
+    setError('');
+    try {
+      const geminiKey = (localStorage.getItem('gemini_key') || '').trim();
+      const { job } = await apiJson('/api/template-analysis/jobs/' + jobId + '/retry-ai', {
+        method: 'POST',
+        headers: geminiKey ? { 'X-Gemini-Key': geminiKey } : {},
+      });
+      setJobs((items) => items.map((item) => item.id === jobId ? { ...item, ...job } : item));
+      setSelectedJobDetail((detail) => detail?.id === jobId ? job : detail);
+    } catch (e) {
+      setError(templateRequestError('retrying the AI analysis', e, 'Could not retry AI analysis.'));
+    } finally {
+      setRetryingAi(false);
     }
   };
 
@@ -679,8 +721,26 @@ export default function ReferenceTemplateLibrary() {
                   </div>
                 )}
                 {selectedJob.error && <p className="mt-3 text-sm text-danger">{selectedJob.error}</p>}
+                {selectedJob.gemini_consent && deterministic?.samples?.length > 0 &&
+                  ['partial','cancelled'].includes(selectedJob.status) &&
+                  ['partial','failed','cancelled'].includes(aiStatus) && (
+                  <div className="mt-3">
+                    <button type="button" className="btn-primary px-3 py-1.5 text-xs"
+                      disabled={retryingAi} onClick={retryAi}>{retryingAi ? 'Queuing…' : 'Retry AI only'}</button>
+                    <p className="mt-1 text-xs text-muted">Uses your saved frames. Completed AI sections are kept.</p>
+                  </div>
+                )}
               </div>
 
+              {report && <div className="flex items-center justify-between rounded-input border border-rule px-4 py-3">
+                <h3 className="text-sm font-semibold text-ink">{showEvidence ? 'Analysis evidence' : 'Style summary'}</h3>
+                <button type="button" className="btn-ghost px-3 py-1 text-xs" aria-expanded={showEvidence}
+                  onClick={() => setShowEvidence(!showEvidence)}>{showEvidence ? 'Back to summary' : 'View evidence'}</button>
+              </div>}
+              {report && !showEvidence && <TemplateStyleCard jobId={selectedJob.id} visual={visual} reviewByKey={reviewByKey}
+                sampleById={sampleById} reviewBusyKey={reviewBusyKey} updateReview={updateReview} aiStatus={aiStatus} aiError={report.ai_error}
+                preferredLayoutId={selectedJob.review?.preferred_composition_id} chooseLayout={chooseLayout} />}
+              {showEvidence && <>
               {deterministic && (
                 <>
                   <div className="card p-5">
@@ -999,6 +1059,7 @@ export default function ReferenceTemplateLibrary() {
                   <ul className="list-disc pl-5 text-xs text-muted space-y-1">{deterministic.limitations.map((item, index) => <li key={index}>{item}</li>)}</ul>
                 </div>
               )}
+              </>}
             </>
           )}
         </section>

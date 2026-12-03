@@ -90,13 +90,13 @@ def test_analysis_reports_exhausted_503_without_raw_server_details(monkeypatch):
         raise _server_error(503)
 
     monkeypatch.setattr("template_system.providers.reference_video.time.sleep", lambda _: None)
-    monkeypatch.setattr("template_system.interpretation._load_interpretation_frames", lambda *args, **kwargs: [])
+    monkeypatch.setattr("template_system.interpretation._load_interpretation_frames", lambda *args, **kwargs: [SimpleNamespace(asset_id='reference_frame_001', timestamp_ms=1000, image_bytes=b'png', media_type='image/png')])
     monkeypatch.setattr(GeminiReferenceAnalyzer, "_prompt", staticmethod(lambda *args: "test"))
     analyzer = GeminiReferenceAnalyzer(
         client=SimpleNamespace(models=SimpleNamespace(generate_content=unavailable)),
         consent_confirmed=True,
     )
-    result = SimpleNamespace(samples=(), to_template_parts=lambda: (None, []))
+    result = SimpleNamespace(samples=(), to_template_parts=lambda: (None, []), scene_boundaries_seconds=())
     with pytest.raises(GeminiReferenceAnalysisError, match="temporarily unavailable after three attempts"):
         analyzer.analyze(result, "unused")
 
@@ -105,13 +105,13 @@ def test_analysis_explains_404_and_identifies_requested_model(monkeypatch):
     def not_found(**kwargs):
         raise errors.ClientError(404, {"error": {"code": 404, "message": "Requested entity was not found."}})
 
-    monkeypatch.setattr("template_system.interpretation._load_interpretation_frames", lambda *args, **kwargs: [])
+    monkeypatch.setattr("template_system.interpretation._load_interpretation_frames", lambda *args, **kwargs: [SimpleNamespace(asset_id='reference_frame_001', timestamp_ms=1000, image_bytes=b'png', media_type='image/png')])
     monkeypatch.setattr(GeminiReferenceAnalyzer, "_prompt", staticmethod(lambda *args: "test"))
     analyzer = GeminiReferenceAnalyzer(
         client=SimpleNamespace(models=SimpleNamespace(generate_content=not_found)),
         model="configured-model", consent_confirmed=True,
     )
-    result = SimpleNamespace(samples=(), to_template_parts=lambda: (None, []))
+    result = SimpleNamespace(samples=(), to_template_parts=lambda: (None, []), scene_boundaries_seconds=())
     with pytest.raises(GeminiReferenceAnalysisError, match="configured-model.*404.*access"):
         analyzer.analyze(result, "unused")
 

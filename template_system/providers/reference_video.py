@@ -12,11 +12,13 @@ from ..reference_report import EvidenceFrame, ReferenceStyleReport, validate_rep
 from ..analysis import ReferenceAnalysisCancelled, ReferenceAnalysisResult
 
 logger = logging.getLogger("clippy.template_analysis")
+metrics_logger = logging.getLogger("uvicorn.error").getChild("clippy.template_analysis")
 DEFAULT_REFERENCE_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 class GeminiReferenceAnalysisError(RuntimeError):
     partial_report: ReferenceStyleReport | None = None
+    completed_passes: tuple[str, ...] = ()
 
 
 def _gemini_report_schema(fields=None):
@@ -46,11 +48,103 @@ def _gemini_report_schema(fields=None):
         return value
 
     schema = remove_unsupported(schema)
+
+    def advertise_frame_ids_only(node):
+        if isinstance(node, dict):
+            properties = node.get("properties", {})
+            if "asset_id" in properties and "timestamp_ms" in properties:
+                properties.pop("timestamp_ms")
+                if "required" in node:
+                    node["required"] = [k for k in node["required"] if k != "timestamp_ms"]
+            for child in node.values():
+                advertise_frame_ids_only(child)
+        elif isinstance(node, list):
+            for child in node:
+                advertise_frame_ids_only(child)
+
+    advertise_frame_ids_only(schema)
     if fields is not None:
         schema["properties"] = {key: value for key, value in schema["properties"].items() if key in fields}
         if "required" in schema:
             schema["required"] = [key for key in schema["required"] if key in fields]
     return types.Schema.model_validate(schema)
+
+
+def _resolve_response_evidence(payload, frame_times):
+    """Resolve exact supplied frame IDs; never pick a replacement by timestamp."""
+    def resolve(citations):
+        if not isinstance(citations, list) or not 1 <= len(citations) <= 12:
+            return None
+        resolved = []
+        for citation in citations:
+            if not isinstance(citation, dict) or citation.keys() - {"asset_id", "timestamp_ms"}:
+                return None
+            asset_id = citation.get("asset_id")
+            if not isinstance(asset_id, str) or asset_id not in frame_times:
+                return None
+            resolved.append({"asset_id": asset_id, "timestamp_ms": frame_times[asset_id]})
+        return resolved
+
+    dropped = 0
+    overview_fields = ("summary", "visual_identity", "editorial_style", "overall_pacing")
+    if payload.get("overview_evidence") or any(
+        payload.get(key) not in (None, "", "unknown") for key in overview_fields
+    ):
+        overview = resolve(payload.get("overview_evidence"))
+        if overview is None:
+            for key in (*overview_fields, "overview_evidence"):
+                payload.pop(key, None)
+            dropped += 1
+        else:
+            payload["overview_evidence"] = overview
+
+    for section in (
+        "color_palette", "backgrounds", "compositions", "text_regions",
+        "graphic_overlays", "effects", "transitions", "scenes",
+    ):
+        findings = payload.get(section)
+        if not isinstance(findings, list):
+            continue
+        supported = []
+        for finding in findings:
+            if not isinstance(finding, dict):
+                supported.append(finding)  # Let the existing report schema reject a malformed object.
+                continue
+            citations = resolve(finding.get("evidence"))
+            if citations is None:
+                dropped += 1
+            else:
+                supported.append({**finding, "evidence": citations})
+        payload[section] = supported
+    return dropped
+
+
+def _keep_temporally_supported_findings(payload, cut_candidates):
+    """Never promote a single still or a gap between samples to a timed edit."""
+    for text in payload.get("text_regions", []):
+        times = sorted({item["timestamp_ms"] for item in text["evidence"]})
+        close_sequence = any(times[i+2] - times[i] <= 500 for i in range(max(0, len(times)-2)))
+        if text.get("animation") not in (None, "none", "unknown") and not close_sequence:
+            text["animation"] = "unknown"
+            text.pop("animation_notes", None)
+
+    def can_classify(transition):
+        kind = transition["kind"]
+        times = sorted({item["timestamp_ms"] for item in transition["evidence"]})
+        at = transition["at_ms"]
+        if not times or not times[0] <= at <= times[-1]:
+            return False
+        if kind == "uncertain":
+            return True
+        if len(times) < 2 or not times[0] < at < times[-1]:
+            return False
+        if kind == "cut":
+            return (times[-1] - times[0] <= 500
+                    and any(abs(at - t*1000) <= 250 for t in cut_candidates))
+        return len(times) >= 3 and times[-1] - times[0] <= 1000
+
+    if "transitions" in payload:
+        payload["transitions"] = [t for t in payload["transitions"] if can_classify(t)]
 
 
 class GeminiReferenceAnalyzer:
@@ -100,7 +194,8 @@ class GeminiReferenceAnalyzer:
             "Describe the editing and graphic treatment visible in the supplied sampled frames. "
             "Return a JSON object containing findings, not the schema itself.\n\n"
             "Evidence rules:\n"
-            "- Every finding must cite exact supplied asset_id and timestamp_ms pairs.\n"
+            "- Cite evidence as objects containing only an exact supplied asset_id; do not return timestamp_ms in citations. Clippy adds the exact frame time.\n"
+            "- Keep timestamps in the separate timing fields only when supported by the cited frames.\n"
             "- Do not invent unseen events, exact durations, or hidden transitions. If timing "
             "cannot be established from sampled frames, leave time fields null or describe it as unknown.\n"
             "- A frame sample is evidence of appearance at that instant, not proof that an element "
@@ -128,7 +223,7 @@ class GeminiReferenceAnalyzer:
             "- For every time-bounded text, effect or scene finding, cited frame timestamps must fall inside the claimed interval.\n"
             "- A transition timestamp must fall between its cited surrounding frames. If only one frame supports a transition, use that exact timestamp.\n\n"
             f"VIDEO FACTS:\n{json.dumps(result.probe.to_dict(), sort_keys=True)}\n\n"
-            f"DETERMINISTIC CUT CANDIDATES (seconds):\n{json.dumps(list(result.scene_boundaries_seconds))}\n\n"
+            f"DETERMINISTIC CUT CANDIDATES (seconds):\n{json.dumps(list(getattr(result, 'scene_boundaries_seconds', ())))}\n\n"
             f"SUPPLIED FRAMES (only valid evidence references):\n{json.dumps(frames, sort_keys=True)}\n\n"
             f"DETERMINISTIC PIXEL MEASUREMENTS (do not call these semantic detections):\n"
             f"{json.dumps(measurements, sort_keys=True)}\n\n"
@@ -156,10 +251,10 @@ class GeminiReferenceAnalyzer:
                         raise ReferenceAnalysisCancelled("reference analysis was cancelled")
                     time.sleep(0.25)
 
-    def analyze(self, result: ReferenceAnalysisResult, evidence_root: str, *, cancel_check=None) -> ReferenceStyleReport:
+    def analyze(self, result: ReferenceAnalysisResult, evidence_root: str, *, cancel_check=None, resume_report=None, completed_passes=()) -> ReferenceStyleReport:
         try:
             from google.genai import errors, types
-            from ..interpretation import _load_interpretation_frames, _selected_indices
+            from ..interpretation import _load_interpretation_frames
         except ImportError as exc:
             raise GeminiReferenceAnalysisError(
                 "google-genai dependencies are unavailable"
@@ -194,42 +289,51 @@ class GeminiReferenceAnalyzer:
         # SDK's JSON envelope, configuration and each part's metadata.
         box_correction = (
             "\n\nCorrect this pass: normalize x, y, width, and height to fractions of "
-            "frame dimensions from 0 to 1; do not use pixel coordinates. Return only the "
+            "frame dimensions from 0 to 1; do not use pixel coordinates. Ensure x+width<=1 and y+height<=1. Return only the "
             "corrected findings with supplied evidence, and omit uncertain boxes."
         )
-        for limit in range(max(1, len(frames)), 0, -1):
-            supplied = [frames[i] for i in _selected_indices(len(frames), limit)]
-            labels = [
-                f"Evidence frame asset_id={frame.asset_id}; timestamp_ms={frame.timestamp_ms}"
-                for frame in supplied
-            ]
-            prompt = self._prompt(result, supplied)
-            prompts = [
-                prompt + f"\n\nAnalyze only {label}; return only fields in this pass's schema. Do not repeat metadata or findings for another pass. If this pass has no findings, return {{}}.\nJSON schema:\n" + schema
-                for (label, _), schema in zip(passes, schemas)
-            ]
-            image_and_label_bytes = sum(
-                4 * ((len(frame.image_bytes) + 2) // 3) + len(json.dumps(label)) + 512
-                for frame, label in zip(supplied, labels)
-            )
-            if image_and_label_bytes + max(len(json.dumps(p + box_correction)) for p in prompts) + 4096 <= 20_000_000:
-                break
-        else:
-            raise GeminiReferenceAnalysisError("No sampled frame fits Gemini's inline request limit.")
-
-        parts = []
-        for frame, label in zip(supplied, labels):
-            parts.append(types.Part.from_text(text=label))
-            parts.append(types.Part.from_bytes(data=frame.image_bytes, mime_type=frame.media_type))
-        allowed = [EvidenceFrame(asset_id=frame.asset_id, timestamp_ms=frame.timestamp_ms) for frame in supplied]
+        json_correction = (
+            "\n\nReturn exactly one compact, valid JSON object. Double-quote property names. "
+            "Do not include markdown, comments, or trailing commas. Omit uncertain or repetitive findings."
+        )
         config = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1)
-        combined = {}
+        done = set(completed_passes)
+        prior = resume_report or {}
+        combined = {key: prior[key] for label, fields in passes
+                    for key in fields if key in prior}
+        dropped_findings = 0
         try:
-            for (label, fields), prompt in zip(passes, prompts):
+            for (label, fields), schema in zip(passes, schemas):
+                if label in done:
+                    continue
+                from ..evidence_selection import select_frames, PASS_LIMITS, PASS_GUIDANCE
+                for limit in range(min(PASS_LIMITS[label], len(frames)), 0, -1):
+                    supplied = select_frames(frames, label, limit, getattr(result, 'scene_boundaries_seconds', ()))
+                    labels = [f"Evidence frame asset_id={frame.asset_id}; timestamp_ms={frame.timestamp_ms}"
+                              for frame in supplied]
+                    prompt = (self._prompt(result, supplied)
+                              + f"\n\nAnalyze only {label}. " + PASS_GUIDANCE[label]
+                              + "\nReturn only fields in this pass. If none apply, return {}.\nJSON schema:\n" + schema)
+                    image_bytes = sum(4 * ((len(frame.image_bytes) + 2) // 3) + len(json.dumps(text)) + 512
+                                      for frame, text in zip(supplied, labels))
+                    prompt_bytes = max(len(json.dumps(prompt + correction))
+                                       for correction in (box_correction, json_correction))
+                    if image_bytes + prompt_bytes + 4096 <= 20_000_000:
+                        break
+                else:
+                    raise GeminiReferenceAnalysisError("No sampled frame fits Gemini's inline request limit.")
+                parts = []
+                for frame, text in zip(supplied, labels):
+                    parts.append(types.Part.from_text(text=text))
+                    parts.append(types.Part.from_bytes(data=frame.image_bytes, mime_type=frame.media_type))
+                allowed = [EvidenceFrame(asset_id=frame.asset_id, timestamp_ms=frame.timestamp_ms) for frame in supplied]
+                frame_times = {frame.asset_id: frame.timestamp_ms for frame in allowed}
+                metrics_logger.info("Gemini %s submitted evidence selection: frames=%d", label, len(supplied))
+                correction = ""
                 for correction_attempt in range(2):
                     try:
                         response = self._generate_with_retry(
-                            contents=[*parts, types.Part.from_text(text=prompt + (box_correction if correction_attempt else ""))],
+                            contents=[*parts, types.Part.from_text(text=prompt + correction)],
                             config=config, cancel_check=cancel_check,
                         )
                     except ReferenceAnalysisCancelled:
@@ -252,6 +356,12 @@ class GeminiReferenceAnalyzer:
                     except Exception as exc:
                         raise GeminiReferenceAnalysisError(f"Gemini {label} analysis failed: {exc}") from exc
 
+                    usage = getattr(response, "usage_metadata", None)
+                    if usage is not None:
+                        metrics_logger.info("Gemini %s usage: input=%s output=%s thought=%s", label,
+                                    getattr(usage, "prompt_token_count", None),
+                                    getattr(usage, "candidates_token_count", None),
+                                    getattr(usage, "thoughts_token_count", None))
                     try:
                         parsed = getattr(response, "parsed", None)
                         if parsed is not None:
@@ -272,19 +382,38 @@ class GeminiReferenceAnalyzer:
                             # cannot overwrite findings validated by another pass.
                             logger.warning("Ignoring out-of-pass fields in Gemini %s: %s", label, sorted(unexpected))
                             payload = {key: value for key, value in payload.items() if key in fields}
-                        validated = ReferenceStyleReport.model_validate(payload)
-                        validate_report_evidence(validated, allowed)
+                        discarded = _resolve_response_evidence(payload, frame_times)
+                        ReferenceStyleReport.model_validate(payload)
+                        _keep_temporally_supported_findings(payload, getattr(result, "scene_boundaries_seconds", ()))
+                        validate_report_evidence(ReferenceStyleReport.model_validate(payload), allowed)
+                        if discarded:
+                            logger.warning("Gemini %s: discarded %d finding(s) with unverifiable frame IDs", label, discarded)
+                            dropped_findings += discarded
+                        for field in fields:
+                            combined.pop(field, None)
                         combined.update(payload)
+                        if not discarded:
+                            done.add(label)
                         break
+                    except json.JSONDecodeError as exc:
+                        if not correction_attempt:
+                            logger.warning("Gemini %s returned malformed JSON; requesting one correction", label)
+                            correction = json_correction
+                            continue
+                        raise GeminiReferenceAnalysisError(
+                            f"Gemini {label} response does not match the report schema: invalid JSON after one correction. "
+                            "Earlier findings were kept if available."
+                        ) from exc
                     except ValidationError as exc:
                         invalid_box = any(
-                            error["type"] in {"greater_than", "greater_than_equal", "less_than", "less_than_equal"}
+                            error["type"] in {"greater_than", "greater_than_equal", "less_than", "less_than_equal", "normalized_box_overflow"}
                             and ("box" in error["loc"] or "subject_regions" in error["loc"])
                             for error in exc.errors(include_url=False, include_context=False, include_input=False)
                         )
                         if invalid_box:
                             if not correction_attempt:
                                 logger.warning("Gemini %s returned an invalid box; requesting one correction", label)
+                                correction = box_correction
                                 continue
                             raise GeminiReferenceAnalysisError(
                                 f"Gemini {label} returned out-of-bounds boxes after one correction. "
@@ -299,12 +428,21 @@ class GeminiReferenceAnalyzer:
                         ) from exc
 
         except GeminiReferenceAnalysisError as exc:
+            exc.completed_passes = tuple(label for label, _ in passes if label in done)
             report = ReferenceStyleReport.model_validate(combined)
             if self._has_findings(report):
                 exc.partial_report = report
             raise
 
         report = ReferenceStyleReport.model_validate(combined)
+        if dropped_findings:
+            exc = GeminiReferenceAnalysisError(
+                f"Clippy could not verify the evidence for {dropped_findings} AI finding(s) and left them out."
+            )
+            exc.completed_passes = tuple(label for label, _ in passes if label in done)
+            if self._has_findings(report):
+                exc.partial_report = report
+            raise exc
         if not self._has_findings(report):
             raise GeminiReferenceAnalysisError(
                 "Gemini returned no evidence-backed findings. The local analysis was saved."
