@@ -10,7 +10,11 @@ $Root = Join-Path $env:LOCALAPPDATA 'Clippy'
 $DesktopMutex = $null
 if ($env:CLIPPY_SETUP_WAIT_STDIN -ne '1') { $DesktopMutex = Enter-ClippyMutex $Root 'Desktop' }
 $InstallMutex = Enter-ClippyMutex $Root
+$originalDesktopMode = [Environment]::GetEnvironmentVariable('CLIPPY_DESKTOP_MODE', 'Process')
+$originalBillingEnabled = [Environment]::GetEnvironmentVariable('BILLING_ENABLED', 'Process')
 try {
+$env:CLIPPY_DESKTOP_MODE = '1'
+$env:BILLING_ENABLED = '0'
 $Contract = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'runtime-contract.json') -Raw | ConvertFrom-Json
 if ($Contract.schema -ne 1 -or $Contract.python -notmatch '^\d+\.\d+\.\d+$' -or $Contract.node -notmatch '^\d+\.\d+\.\d+$' -or $Contract.ffmpeg -notmatch '^\d+\.\d+(?:\.\d+)?$' -or $Contract.ffmpegArchiveName -notmatch '^ffmpeg-[0-9.]+-essentials_build\.zip$' -or $Contract.ffmpegArchiveSha256 -notmatch '^[a-f0-9]{64}$' -or $Contract.ffmpegPrimaryUrl -notmatch '^https://www\.gyan\.dev/ffmpeg/builds/' -or $Contract.ffmpegFallbackUrl -notmatch '^https://github\.com/GyanD/codexffmpeg/releases/download/') { throw 'Unsupported runtime contract.' }
 $PythonVersion = $Contract.python
@@ -808,6 +812,8 @@ if ([string]::IsNullOrWhiteSpace($LocalRuntimeArchive) -and $RuntimeManifest) {
 Remove-ClippyScratchRoot
 Write-Stage "Runtime setup completed successfully."
 } finally {
+    [Environment]::SetEnvironmentVariable('CLIPPY_DESKTOP_MODE', $originalDesktopMode, 'Process')
+    [Environment]::SetEnvironmentVariable('BILLING_ENABLED', $originalBillingEnabled, 'Process')
     $InstallMutex.ReleaseMutex(); $InstallMutex.Dispose()
     if ($DesktopMutex) { $DesktopMutex.ReleaseMutex(); $DesktopMutex.Dispose() }
 }

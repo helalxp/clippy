@@ -123,13 +123,12 @@ class TestExpiredJobs:
         return httpx.AsyncClient(transport=httpx.MockTransport(handler),
                                  base_url="http://api"), calls
 
-    def test_a_job_gone_from_disk_is_restored_from_the_archive(self):
+    def test_a_missing_local_job_does_not_try_hosted_restore(self):
         from mcp_server import _tool_get_job_status
         client, calls = self._client([])
         out, is_error = asyncio.run(_tool_get_job_status(client, {"job_id": "j"}))
-        assert not is_error and out["status"] == "completed"
-        assert calls == [("GET", "/api/status/j"), ("POST", "/api/projects/j/restore"),
-                         ("GET", "/api/status/j")]
+        assert is_error
+        assert calls == [("GET", "/api/status/j")]
 
     def test_a_live_job_is_not_restored(self):
         from mcp_server import _tool_get_job_status

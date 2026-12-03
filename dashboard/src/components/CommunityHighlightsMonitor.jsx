@@ -31,7 +31,7 @@ const formatDuration = (seconds) => {
   return minutes ? `${minutes}m ${remainder}s` : `${remainder}s`;
 }
 
-export default function CommunityHighlightsMonitor({ connections, onOpenJob, geminiApiKey }) {
+export default function CommunityHighlightsMonitor({ connections, onOpenJob, geminiApiKey, isVisible }) {
   const [streamUrl, setStreamUrl] = useState('');
   const [sessions, setSessions] = useState([]);
   const [captures, setCaptures] = useState([]);
@@ -118,6 +118,7 @@ export default function CommunityHighlightsMonitor({ connections, onOpenJob, gem
   }, [candidates, previewCandidateId, closeCandidatePreview]);
 
   useEffect(() => {
+    if (!isVisible) return;
     for (const candidate of candidates) {
       const jobId = candidate.generation_job_id;
       if (
@@ -131,7 +132,7 @@ export default function CommunityHighlightsMonitor({ connections, onOpenJob, gem
         break;
       }
     }
-  }, [candidates, onOpenJob]);
+  }, [candidates, onOpenJob, isVisible]);
 
   const streamReference = parseCommunityHighlightsStreamUrl(streamUrl);
   const providerConnection = streamReference ? connections?.[streamReference.provider] : null;
@@ -155,13 +156,13 @@ export default function CommunityHighlightsMonitor({ connections, onOpenJob, gem
       : connections === undefined
         ? 'Checking saved streaming-account connections…'
         : connections === null
-          ? 'Clippy could not verify the provider connection. Check the account-card error above; starting stays disabled until the status can be checked.'
+          ? 'Omniclips could not verify the provider connection. Check the account-card error above; starting stays disabled until the status can be checked.'
           : providerConnected
             ? `${providerName} is connected. Start chat monitoring and rolling recording for this same stream.`
             : providerConnection?.status === 'storage_unavailable'
-              ? 'Clippy cannot access Windows Credential Manager. Use the packaged Windows desktop app to connect a streaming account.'
+              ? 'Omniclips cannot access Windows Credential Manager. Use the packaged Windows desktop app to connect a streaming account.'
               : providerConnection?.status === 'credential_error'
-                ? `Clippy could not read the saved ${providerName} credentials. Reconnect that account in the card above.`
+                ? `Omniclips could not read the saved ${providerName} credentials. Reconnect that account in the card above.`
                 : providerConnection?.authorization_available === false
                   ? `${providerName} sign-in is not configured for this installation. Check its OAuth app registration.`
                   : `Connect your ${streamReference.provider === 'youtube' ? 'Google account for YouTube' : 'Twitch account'} in the card above before starting this stream.`;
@@ -327,7 +328,7 @@ export default function CommunityHighlightsMonitor({ connections, onOpenJob, gem
       }
 
       await refreshSessions().catch((refreshError) => {
-        setError(refreshError?.detail || 'Highlighting started, but Clippy could not refresh the current status.');
+        setError(refreshError?.detail || 'Highlighting started, but Omniclips could not refresh the current status.');
       });
     } catch (requestError) {
       setError(requestError?.detail || requestError.message || 'Could not start Community Highlights.');
@@ -456,7 +457,7 @@ export default function CommunityHighlightsMonitor({ connections, onOpenJob, gem
             target_clips: 1,
           }),
         });
-        if (!result?.job_id) throw new Error('Clippy did not return a generation job.');
+        if (!result?.job_id) throw new Error('Omniclips did not return a generation job.');
         requestedGenerationJobs.current.add(result.job_id);
       } else {
         await apiJson(`/api/community-highlights/candidates/${encodeURIComponent(candidateId)}/decision`, {
@@ -934,7 +935,7 @@ export default function CommunityHighlightsMonitor({ connections, onOpenJob, gem
         )}
 
         <p className="mt-4 border-t border-rule pt-3 text-xs text-muted">
-          Approving a highlight creates one vertical Short in Clippy. Publishing remains a separate action.
+          Approving a highlight creates one vertical Short in Omniclips. Publishing remains a separate action.
         </p>
       </section>
 

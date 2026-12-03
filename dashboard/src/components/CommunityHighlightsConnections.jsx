@@ -11,13 +11,13 @@ const PROVIDERS = [
     id: 'twitch',
     name: 'Twitch',
     action: 'Sign in with Twitch',
-    description: 'Authorize Clippy to read Twitch chat activity for the live streams you choose to monitor.',
+    description: 'Authorize Omniclips to read Twitch chat activity for the live streams you choose to monitor.',
   },
   {
     id: 'youtube',
     name: 'YouTube',
     action: 'Sign in with Google',
-    description: 'Sign in to Google to authorize YouTube live-chat access for Community Highlights. This is separate from your Clippy account: it does not sign you into Clippy or request access to Gmail. Google’s read-only YouTube permission can also cover other YouTube account data.',
+    description: 'Sign in to Google to authorize YouTube live-chat access for Community Highlights. This does not sign you into Omniclips or request access to Gmail. Google’s read-only YouTube permission can also cover other YouTube account data.',
   },
 ];
 
@@ -158,7 +158,7 @@ export default function CommunityHighlightsConnections({ compact = false, onConn
       const started = await apiJson(`/api/community-highlights/${provider}/authorize`, { method: 'POST' });
       activeFlow.current = started.flow_id;
       setFlow({ ...started, provider });
-      setFlowMessage('Complete authorization in your browser. Clippy will finish connecting automatically.');
+      setFlowMessage('Complete authorization in your browser. Omniclips will finish connecting automatically.');
       await openAuthorizationUrl(started.verification_url || started.authorization_url, pendingWindow);
       pollTimer.current = setTimeout(() => pollAuthorization(started.flow_id, provider), provider === 'twitch'
         ? Math.max(1500, started.poll_interval * 1000)
@@ -211,7 +211,7 @@ export default function CommunityHighlightsConnections({ compact = false, onConn
       setFlowMessage('');
     } catch (requestError) {
       activeFlow.current = flowId;
-      setError(requestError?.detail || 'Could not cancel sign-in. Clippy will keep checking its status.');
+      setError(requestError?.detail || 'Could not cancel sign-in. Omniclips will keep checking its status.');
       if (flowId) {
         pollTimer.current = setTimeout(() => pollAuthorization(flowId, provider), 1500);
       }
@@ -351,7 +351,7 @@ export default function CommunityHighlightsConnections({ compact = false, onConn
       )}
       <div className="mt-5 pt-4 border-t border-rule flex items-start gap-2 text-xs text-muted leading-relaxed">
         <LockKeyhole size={14} className="shrink-0 mt-0.5 text-brass" />
-        <span>Provider authorization stays separate from your Clippy sign-in. Tokens are stored in Windows Credential Manager, not browser storage or the regular settings file.</span>
+        <span>Provider authorization is separate from the app. Tokens are stored in Windows Credential Manager, not browser storage or the regular settings file.</span>
       </div>
     </section>
   );

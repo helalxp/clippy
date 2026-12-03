@@ -221,6 +221,54 @@ const BACKEND_HOST: &str = "127.0.0.1";
 const RENDERER_HOST: &str = "127.0.0.1";
 const BGUTIL_VERSION: &str = "1.3.2";
 
+// Values used only by the retired hosted service must never cross the native
+// desktop boundary. Keep local BYOK settings (for example GEMINI_API_KEY)
+// available to the preserved desktop workflows.
+const HOSTED_ENVIRONMENT_DENYLIST: &[&str] = &[
+    "AGENTLEDGER_API_KEY",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_DEFAULT_REGION",
+    "AWS_ENDPOINT_URL",
+    "AWS_PROFILE",
+    "AWS_REGION",
+    "AWS_S3_BUCKET",
+    "AWS_S3_PUBLIC_BUCKET",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "DATABASE_URL",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "JWT_SECRET",
+    "MANAGED_GEMINI_API_KEY",
+    "MANAGED_UPLOAD_POST_API_KEY",
+    "OAUTH_REDIRECT_URI",
+    "OPENPANEL_CLIENT_SECRET",
+    "POSTGRES_DB",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_USER",
+    "R2_ACCESS_KEY_ID",
+    "R2_ACCOUNT_ID",
+    "R2_BUCKET",
+    "R2_ENDPOINT",
+    "R2_SECRET_ACCESS_KEY",
+    "S3_ACCESS_KEY_ID",
+    "S3_BUCKET",
+    "S3_ENDPOINT",
+    "S3_SECRET_ACCESS_KEY",
+    "SMTP_PASSWORD",
+    "SMTP_USER",
+    "STRIPE_SECRET_KEY",
+    "STRIPE_WEBHOOK_SECRET",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+];
+
+fn remove_hosted_environment(command: &mut Command) {
+    for &name in HOSTED_ENVIRONMENT_DENYLIST {
+        command.env_remove(name);
+    }
+}
+
 // Keep supervised console applications from opening extra Windows terminal
 // windows. Their stdout/stderr remain redirected to Clippy's log files.
 fn configure_hidden_console(command: &mut Command) {
@@ -585,6 +633,7 @@ impl Supervisor {
             .env_remove("NPM_CONFIG_USERCONFIG")
             .stdout(Stdio::from(bgutil_log.try_clone().map_err(|e| e.to_string())?))
             .stderr(Stdio::from(bgutil_log.try_clone().map_err(|e| e.to_string())?));
+        remove_hosted_environment(&mut bgutil_command);
         configure_hidden_console(&mut bgutil_command);
         let bgutil_process = match bgutil_command.spawn() {
             Ok(mut process) => {
@@ -666,6 +715,7 @@ impl Supervisor {
             .env("CLIPPY_MODELS_DIR", &paths.models)
             .env("CLIPPY_SETTINGS_PATH", &paths.settings_file)
             .env("CLIPPY_DESKTOP_MODE", "1")
+            .env("BILLING_ENABLED", "0")
             .env("REFERENCE_TEMPLATES_DIR", &paths.references)
             .env("CLIPPY_NODE_EXE", &paths.node)
             .env("HF_HOME", paths.models.join("huggingface"))
@@ -704,6 +754,7 @@ impl Supervisor {
                 backend_log.try_clone().map_err(|e| e.to_string())?,
             ))
             .stderr(Stdio::from(backend_log));
+        remove_hosted_environment(&mut backend_command);
         configure_hidden_console(&mut backend_command);
         let mut backend = backend_command
             .spawn()
@@ -738,6 +789,7 @@ impl Supervisor {
             .env("REMOTION_BUNDLE_PATH", paths.root.join("remotion"))
             .stdout(Stdio::from(renderer_stdout))
             .stderr(Stdio::from(renderer_log));
+        remove_hosted_environment(&mut renderer_command);
         configure_hidden_console(&mut renderer_command);
         let renderer = renderer_command.spawn();
 
@@ -1089,6 +1141,35 @@ mod managed_path_tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hosted_environment_values_are_removed_from_desktop_children() {
+        use std::{ffi::OsStr, process::Command};
+
+        let mut command = Command::new("clippy-test-child");
+        for &name in super::HOSTED_ENVIRONMENT_DENYLIST {
+            command.env(name, "ambient-hosted-value");
+        }
+        command.env("GEMINI_API_KEY", "local-byok-value");
+
+        super::remove_hosted_environment(&mut command);
+
+        for &name in super::HOSTED_ENVIRONMENT_DENYLIST {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == OsStr::new(name) && value.is_none()),
+                "{name} must be removed from the desktop child environment"
+            );
+        }
+        assert!(
+            command.get_envs().any(|(key, value)| {
+                key == OsStr::new("GEMINI_API_KEY")
+                    && value == Some(OsStr::new("local-byok-value"))
+            }),
+            "the local BYOK contract must remain intact"
+        );
     }
 }
 

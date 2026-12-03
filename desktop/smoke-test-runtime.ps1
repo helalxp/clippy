@@ -33,7 +33,7 @@ $originalRuntimeArchive = $env:CLIPPY_PYTHON_RUNTIME_ARCHIVE
 $originalRuntimeChecksum = $env:CLIPPY_PYTHON_RUNTIME_CHECKSUM
 $originalForceCpuRuntime = $env:CLIPPY_FORCE_CPU_RUNTIME
 $originalEnvironment = @{}
-foreach ($key in @('PATH','OUTPUT_DIR','UPLOAD_DIR','REFERENCE_TEMPLATES_DIR','CLIPPY_SETTINGS_PATH','CLIPPY_DATA_DIR','CLIPPY_LIBRARY_DIR','CLIPPY_MODELS_DIR','HF_HOME','TORCH_HOME','PYTHONHOME','PYTHONPATH','NODE_OPTIONS','NODE_PATH')) { $originalEnvironment[$key] = [Environment]::GetEnvironmentVariable($key, 'Process') }
+foreach ($key in @('PATH','OUTPUT_DIR','UPLOAD_DIR','REFERENCE_TEMPLATES_DIR','CLIPPY_SETTINGS_PATH','CLIPPY_DATA_DIR','CLIPPY_LIBRARY_DIR','CLIPPY_MODELS_DIR','HF_HOME','TORCH_HOME','PYTHONHOME','PYTHONPATH','NODE_OPTIONS','NODE_PATH','CLIPPY_DESKTOP_MODE','BILLING_ENABLED')) { $originalEnvironment[$key] = [Environment]::GetEnvironmentVariable($key, 'Process') }
 if ([string]::IsNullOrWhiteSpace($originalLocalAppData)) {
     throw "The first-run smoke test requires the Windows LOCALAPPDATA environment variable."
 }
@@ -47,6 +47,8 @@ $setupStderr = Join-Path $smokeRoot "setup.stderr.log"
 $setupLog = Join-Path $smokeLocalAppData "Clippy\logs\runtime-setup.log"
 
 try {
+    $env:CLIPPY_DESKTOP_MODE = '1'
+    $env:BILLING_ENABLED = '0'
     Assert-Sha256 $PayloadArchive $PayloadChecksum "embedded application payload"
     Assert-Sha256 $CpuRuntimeArchive $CpuRuntimeChecksum "CPU Python runtime archive"
 

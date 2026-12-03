@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Loader2, Check, Zap, Clock } from 'lucide-react';
 import { apiJson } from '../lib/api';
-import { track } from '../lib/analytics';
 import Modal from './ui/Modal';
 
 // Opens when a job hits a 402 (quota exceeded). This is the highest-intent
@@ -42,26 +41,21 @@ const PLAN_BLURBS = {
 // single free minute and pasted a 21-90 min video (93 of 99 sampled,
 // 16-sep-2026): they are being asked to pay before seeing one clip. The offer
 // turns that wall into a first run; the plans stay the way to the whole video.
-// source: the surface that opened it, when it is not the wall or the generic
-// upsell (WatermarkModal passes 'watermark'), so CheckoutStarted can be split
-// by origin. highlight: the plan put forward; the watermark notice asked about
+// highlight: the plan put forward; the watermark notice asked about
 // the cheapest way out, so it opens on starter instead of creator.
 // partialJob: { processed_minutes, total_minutes } of the job on screen when the
 // "clip the whole video" banner opened it, so the copy talks about the rest of
 // that video instead of the watermark.
 export default function TopUpModal({ onClose, required, remaining, partialMinutes = 0, onPartial = null,
-                                     context = 'wall', source: sourceOverride = null,
+                                     context = 'wall',
                                      highlight: highlightPlan = 'creator', partialJob = null }) {
   const [plans, setPlans] = useState([]);
   const [topups, setTopups] = useState([]);
   const [showTopups, setShowTopups] = useState(false);
   const [busyPrice, setBusyPrice] = useState(null);
   const isUpsell = context === 'upsell';
-  const source = sourceOverride || (isUpsell ? 'upsell' : 'wall');
 
   useEffect(() => {
-    track(isUpsell ? 'UpsellModalSeen' : 'QuotaWallSeen',
-          { props: { required: required ?? null, remaining: remaining ?? null, source } });
     apiJson('/api/billing/plans')
       .then((d) => {
         const monthly = (d.plans || []).filter((p) => p.interval === 'month');
@@ -72,42 +66,17 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
       })
       .catch(() => {});
     // Plans are fetched once per open; the props only shape the copy.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Instrumented in three steps on purpose. Between 25-jul and 1-ago the modals
-  // logged 35 checkout clicks and Stripe recorded ONE new subscription, and
-  // nothing in between was measured — this modal fired only its own
-  // *ModalCheckout event, so "clicked but never reached Stripe" and "reached
-  // Stripe and abandoned" were indistinguishable. CheckoutStarted (click, same
-  // meaning as PricingSection's) → CheckoutRedirected (we hold a Stripe URL) →
-  // CheckoutFailed (we don't) separates them.
-
-  const buy = async (entry, kind) => {
+  const buy = async (entry) => {
     setBusyPrice(entry.price_id);
-    const props = { kind, plan: entry.plan || null, minutes: entry.minutes, source };
-    track(isUpsell ? 'UpsellModalCheckout' : 'QuotaWallCheckout', { props });
-    track('CheckoutStarted', { props });
-    // Same stash PricingSection sets, so a plan bought from the modal also
-    // carries its price into the Subscribed goal (AccountPage reads it back).
-    // Top-ups deliberately don't set it — they never count as a subscription.
-    if (kind === 'subscription') {
-      try {
-        localStorage.setItem('os_pending_checkout', JSON.stringify({
-          plan: entry.plan, interval: entry.interval, amount: entry.amount,
-          currency: entry.currency,
-        }));
-      } catch (_) { /* ignore storage errors */ }
-    }
     try {
       const { url } = await apiJson('/api/billing/checkout', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ price_id: entry.price_id }),
       });
-      track('CheckoutRedirected', { props });
       window.location.href = url;
     } catch (e) {
-      track('CheckoutFailed', { props: { ...props, reason: String(e?.detail || e?.message || 'unknown').slice(0, 120) } });
       setBusyPrice(null);
       alert(e?.detail || 'Could not start checkout.');
     }
@@ -198,7 +167,7 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
                   <span>Skips the free queue</span>
                 </li>
               </ul>
-              <button onClick={() => buy(entry, 'subscription')} disabled={busyPrice !== null}
+              <button onClick={() => buy(entry)} disabled={busyPrice !== null}
                       className={`w-full ${highlight ? 'btn-primary' : 'btn-ghost'}`}>
                 {busyPrice === entry.price_id
                   ? <Loader2 size={18} className="animate-spin" />
@@ -225,7 +194,7 @@ export default function TopUpModal({ onClose, required, remaining, partialMinute
         ) : (
           <div className="grid grid-cols-2 gap-3 mt-2">
             {topups.map((t) => (
-              <button key={t.price_id} onClick={() => buy(t, 'topup')} disabled={busyPrice !== null}
+              <button key={t.price_id} onClick={() => buy(t)} disabled={busyPrice !== null}
                       className="border border-rule hover:border-brass rounded-card p-3 text-left transition-colors disabled:opacity-50">
                 <div className="text-ink text-sm font-medium flex items-center gap-1.5">
                   <Clock size={14} className="text-muted" />+{t.minutes} min

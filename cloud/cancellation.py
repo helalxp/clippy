@@ -41,7 +41,6 @@ from .models import CancellationFeedback, Subscription
 
 router = APIRouter()
 
-# Mirrors the REASONS list in dashboard/src/components/CancelPlanModal.jsx.
 # Each maps to the closest value of Stripe's own cancellation_details.feedback
 # enum, so the reason also shows up on the subscription in Stripe.
 CANCEL_REASONS = {

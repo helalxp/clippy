@@ -44,7 +44,8 @@ import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module='google.protobuf')
 
 # Load environment variables
-load_dotenv()
+if os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower() not in ("1", "true", "yes"):
+    load_dotenv()
 
 # --- Constants ---
 ASPECT_RATIO = 9 / 16

@@ -17,7 +17,8 @@ import sys
 from dotenv import load_dotenv
 from platform_compat import resolve_cookies_write_path
 
-load_dotenv()
+if os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower() not in ("1", "true", "yes"):
+    load_dotenv()
 
 
 def _find_cookies_path():
