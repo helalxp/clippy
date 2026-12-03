@@ -89,4 +89,4 @@ def write_text_overlay(
     else:
         parts.append("box=0")
 
-    return "," + ":".join(parts)
+    return ",drawtext=" + ":".join(parts[1:])

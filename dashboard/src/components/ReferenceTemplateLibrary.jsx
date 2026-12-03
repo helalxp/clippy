@@ -762,6 +762,11 @@ export default function ReferenceTemplateLibrary() {
                   </div>
                   {visual ? (
                     <>
+                      {aiStatus === 'partial' && (
+                        <div className="rounded-input bg-amber-500/10 p-3 text-sm text-ink">
+                          Showing findings from the passes that finished. {report.ai_error}
+                        </div>
+                      )}
                       <div>
                         <p className="text-sm text-ink leading-relaxed">{visual.summary || 'No summary returned.'}</p>
                         {visual.visual_identity && <p className="text-sm text-muted mt-2">{visual.visual_identity}</p>}

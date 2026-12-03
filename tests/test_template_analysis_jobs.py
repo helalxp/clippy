@@ -131,7 +131,7 @@ def test_gemini_failure_does_not_discard_deterministic_result(tmp_path, monkeypa
         def __init__(self, **kwargs):
             assert kwargs == {"consent_confirmed": True}
 
-        def analyze(self, result, evidence_root):
+        def analyze(self, result, evidence_root, *, cancel_check=None):
             raise RuntimeError("provider unavailable")
 
     monkeypatch.setattr(analysis_module, "analyze_reference_video", fake_analyze)
@@ -159,7 +159,8 @@ def test_store_deletes_only_terminal_jobs(tmp_path):
         store.get(job["id"])
 
 
-def test_cancellation_during_gemini_preserves_deterministic_report(tmp_path, monkeypatch):
+@pytest.mark.parametrize("raise_cancel", [False, True])
+def test_cancellation_during_gemini_preserves_deterministic_report(tmp_path, monkeypatch, raise_cancel):
     import template_system.analysis as analysis_module
     from template_system.reference_report import ReferenceStyleReport
 
@@ -189,8 +190,10 @@ def test_cancellation_during_gemini_preserves_deterministic_report(tmp_path, mon
         def __init__(self, **kwargs):
             assert kwargs == {"consent_confirmed": True}
 
-        def analyze(self, result, evidence_root):
+        def analyze(self, result, evidence_root, *, cancel_check=None):
             store.request_cancel(job["id"])
+            if raise_cancel:
+                raise analysis_module.ReferenceAnalysisCancelled("cancelled during retry")
             return ReferenceStyleReport(summary="This result must be discarded")
 
     monkeypatch.setattr(analysis_module, "analyze_reference_video", fake_analyze)
@@ -348,3 +351,51 @@ def test_unexpected_analysis_failure_is_logged_with_traceback(tmp_path, monkeypa
     assert store.get(job["id"])["status"] == "failed"
     assert "Reference analysis job failed" in caplog.text
     assert "synthetic analysis failure" in caplog.text
+
+
+def test_job_saves_valid_ai_findings_when_last_pass_exhausts_retries(tmp_path, monkeypatch):
+    from google.genai import errors
+
+    from template_system.providers.reference_video import GeminiReferenceAnalyzer
+
+    store, job = _create_job(tmp_path, consent=True)
+    asset = SimpleNamespace(id="reference_frame_001", source_timestamp_ms=1000,
+                            width=640, height=360, sha256="test", size_bytes=3)
+    result = SimpleNamespace(
+        probe=SimpleNamespace(to_dict=lambda: {"duration_seconds": 8}),
+        scene_boundaries_seconds=(), visual_measurements=(), coverage={},
+        status="complete", limitations=(), samples=(),
+        to_template_parts=lambda: (None, [asset]),
+    )
+    frame = SimpleNamespace(asset_id=asset.id, timestamp_ms=1000,
+                            image_bytes=b"png", media_type="image/png")
+    monkeypatch.setattr("template_system.analysis.analyze_reference_video", lambda *args, **kwargs: result)
+    monkeypatch.setattr("template_system.interpretation._load_interpretation_frames", lambda *args, **kwargs: [frame])
+    monkeypatch.setattr("template_system.providers.reference_video.time.sleep", lambda _: None)
+    evidence = [{"asset_id": asset.id, "timestamp_ms": 1000}]
+    responses = [
+        {"summary": "A framing finding", "overview_evidence": evidence},
+        {"text_regions": [{"id": "caption", "role": "caption", "box": {"x": 0, "y": 0.7, "width": 0.8, "height": 0.1},
+                           "typography": {}, "evidence": evidence, "confidence": "high"}]},
+    ]
+    calls = []
+
+    def generate_content(**kwargs):
+        calls.append(kwargs)
+        if not responses:
+            raise errors.ServerError(503, {"error": {"code": 503, "message": "unavailable"}})
+        return SimpleNamespace(parsed=None, text=json.dumps(responses.pop(0)))
+
+    client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+    execute_reference_analysis_job(
+        store, job["id"], analyzer_factory=lambda **opts: GeminiReferenceAnalyzer(client=client, **opts),
+    )
+
+    saved = store.get(job["id"])
+    report = store.get_report(job["id"])
+    assert len(calls) == 5
+    assert saved["status"] == saved["ai_status"] == "partial"
+    assert "motion and timing" in saved["ai_error"]
+    assert report["ai_report"]["summary"] == "A framing finding"
+    assert report["ai_report"]["text_regions"][0]["id"] == "caption"
+    assert report["deterministic"]["technical"]["duration_seconds"] == 8

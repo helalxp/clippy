@@ -25,6 +25,7 @@ from .analysis import (
     analyze_reference_video,
 )
 from .providers.reference_video import (
+    DEFAULT_REFERENCE_GEMINI_MODEL,
     GeminiReferenceAnalyzer,
     GeminiReferenceAnalysisError,
 )
@@ -379,7 +380,7 @@ class AnalysisJobStore:
         """Atomically persist the final report and honor any concurrent cancel."""
         if status not in {"completed", "partial", "cancelled"}:
             raise ValueError("invalid terminal analysis status")
-        if ai_status not in {"complete", "failed", "not_consented", "cancelled"}:
+        if ai_status not in {"complete", "partial", "failed", "not_consented", "cancelled"}:
             raise ValueError("invalid terminal AI status")
         path = self._manifest_path(job_id)
         with self._lock(str(path)):
@@ -403,7 +404,7 @@ class AnalysisJobStore:
             else:
                 final_report["ai_status"] = ai_status
                 final_report["ai_error"] = ai_error
-                if ai_status != "complete":
+                if ai_status not in {"complete", "partial"}:
                     final_report["ai_report"] = None
 
             report_path = self._job_dir(job_id) / "report.json"
@@ -584,7 +585,7 @@ def execute_reference_analysis_job(
             evidence_bytes = sum(int(asset.size_bytes) for asset in assets)
             logger.info(
                 "Gemini reference interpretation started: job_id=%s model=%s frame_count=%s evidence_bytes=%s",
-                job_id, os.environ.get("GEMINI_MODEL") or "gemini-3.1-flash-lite",
+                job_id, os.environ.get("GEMINI_MODEL") or DEFAULT_REFERENCE_GEMINI_MODEL,
                 len(assets), evidence_bytes,
             )
             try:
@@ -593,9 +594,25 @@ def execute_reference_analysis_job(
                     if analyzer_factory is not None
                     else GeminiReferenceAnalyzer(consent_confirmed=True)
                 )
-                ai_report = analyzer.analyze(analysis_result, str(evidence_dir)).model_dump(mode="json")
+                ai_report = analyzer.analyze(
+                    analysis_result, str(evidence_dir), cancel_check=cancelled,
+                ).model_dump(mode="json")
                 ai_status = "complete"
                 logger.info("Gemini reference interpretation completed: job_id=%s", job_id)
+            except ReferenceAnalysisCancelled:
+                report["ai_status"] = "cancelled"
+                store.finish(
+                    job_id, report, status="cancelled", ai_status="cancelled",
+                    ai_error="Cancellation was requested during visual interpretation.",
+                )
+                return
+            except GeminiReferenceAnalysisError as exc:
+                logger.warning("Gemini reference interpretation incomplete: job_id=%s", job_id, exc_info=True)
+                ai_status = "failed"
+                if exc.partial_report is not None:
+                    ai_report = exc.partial_report.model_dump(mode="json")
+                    ai_status = "partial"
+                ai_error = str(exc)[:1000]
             except Exception as exc:
                 logger.exception("Gemini reference interpretation failed: job_id=%s", job_id)
                 ai_status = "failed"
@@ -606,7 +623,7 @@ def execute_reference_analysis_job(
         final_status = "completed" if ai_status == "complete" else "partial"
         report["ai_status"] = ai_status
         report["ai_error"] = ai_error
-        report["ai_report"] = ai_report if ai_status == "complete" else None
+        report["ai_report"] = ai_report
         finished = store.finish(
             job_id, report, status=final_status,
             ai_status=ai_status, ai_error=ai_error,
