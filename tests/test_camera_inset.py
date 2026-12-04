@@ -6,6 +6,9 @@ from camera_inset import (
     nearest_corner,
     usable,
 )
+import shutil
+import subprocess
+import pytest
 
 HD = (1920, 1080)
 
@@ -76,7 +79,58 @@ class TestUsable:
         assert usable((1500, 850, 350, 200), 1080)
 
 
+def test_webcam_confirmation_rejects_uncertain_or_low_confidence_answers():
+    from camera_inset import parse_webcam_confirmation
+    assert parse_webcam_confirmation('{"webcam": "yes", "confidence": 0.95}') is True
+    assert parse_webcam_confirmation('{"webcam": "no", "confidence": 0.95}') is False
+    assert parse_webcam_confirmation('{"webcam": "yes", "confidence": 0.5}') is None
+    assert parse_webcam_confirmation('{"webcam": "uncertain", "confidence": 0.95}') is None
+    assert parse_webcam_confirmation('not json') is None
+
+
 class TestInsetFiltergraph:
+    def test_reference_solid_background_is_used_for_camera_layout(self):
+        graph = inset_filtergraph(1920, 1080, 1080, 1920, (1500, 880, 356, 200),
+                                  template_background={"mode": "solid", "color": "#123456"})
+        assert "drawbox=color=0x123456" in graph
+
+    @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg is required")
+    def test_reference_camera_above_gameplay_renders_the_expected_regions(self, tmp_path):
+        source = tmp_path / "gameplay.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "color=red:s=320x180:r=24:d=1,drawbox=x=240:y=0:w=80:h=60:color=blue:t=fill",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)], check=True)
+        graph = inset_filtergraph(320, 180, 180, 320, (240, 0, 80, 60),
+                                  camera_ratio=0.4, camera_on_top=True)
+        frame = subprocess.run(["ffmpeg", "-v", "error", "-i", str(source),
+                                "-filter_complex", graph, "-map", "[v]", "-frames:v", "1",
+                                "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                               check=True, capture_output=True).stdout
+        pixel = lambda x, y: frame[(y * 180 + x) * 3:(y * 180 + x + 1) * 3]
+        camera = pixel(90, 80)
+        screen = pixel(30, 200)
+        assert camera[2] > camera[0] * 2
+        assert screen[0] > screen[2] * 2
+
+    def test_camera_can_be_placed_above_screen_for_a_reference_layout(self):
+        graph = inset_filtergraph(1920, 1080, 1080, 1920, (1500, 880, 356, 200),
+                                  camera_on_top=True)
+        assert "[bg][cam]overlay=x=0:y=353[withcamera]" in graph
+        assert "[withcamera][screen]overlay=x=0:y=959" in graph
+
+    def test_explicit_reference_camera_ratio_can_fill_half_the_canvas(self):
+        graph = inset_filtergraph(1920, 1080, 1080, 1920, (1500, 880, 356, 200),
+                                  camera_ratio=0.5, camera_on_top=True)
+        cam = graph.split("[ca]")[-1].split("[cam]")[0]
+        assert "scale=1080:960" in cam
+
+    def test_large_reference_camera_does_not_stretch_gameplay(self):
+        graph = inset_filtergraph(1920, 1080, 1080, 1920, (1500, 880, 356, 200),
+                                  camera_ratio=0.75, camera_on_top=True)
+        screen = graph.split("[sa]")[-1].split("[screen]")[0]
+        width, height = (int(v) for v in screen.split("scale=")[1].split(":")[:2])
+        assert abs(width / height - 1920 / 1080) < 0.01
+
     def test_graph_places_screen_and_camera(self):
         graph = inset_filtergraph(1920, 1080, 1080, 1920, (1500, 880, 350, 200))
         assert "split=3" in graph

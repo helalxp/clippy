@@ -167,7 +167,28 @@ def test_choose_samples_uses_uniform_bounded_fallback():
     samples = choose_sample_timestamps(60, [], max_samples=6)
 
     assert len(samples) == 6
-    assert samples == pytest.approx([5, 15, 25, 35, 45, 55])
+    assert samples[0] <= 1.0
+    assert samples[-1] >= 50.0
+
+
+def test_samples_opening_and_both_sides_of_cut_without_losing_broad_coverage():
+    samples = choose_sample_timestamps(60, [20, 20, 20.0], max_samples=12)
+    assert samples == choose_sample_timestamps(60, [20], max_samples=12)
+    assert len(samples) <= 12
+    assert samples == sorted(samples)
+    assert len({round(value * 1000) for value in samples}) == len(samples)
+    assert samples[0] <= 1.0
+    assert any(19.7 <= value < 20 for value in samples)
+    assert any(20 < value <= 20.3 for value in samples)
+    assert any(value >= 50 for value in samples)
+
+
+def test_short_reference_samples_have_distinct_millisecond_timestamps():
+    samples = choose_sample_timestamps(0.01, [0.005, 0.005], max_samples=24)
+    assert samples
+    assert len(samples) <= 24
+    assert all(0 < value < 0.01 for value in samples)
+    assert len({round(value * 1000) for value in samples}) == len(samples)
 
 
 def test_choose_samples_prioritizes_scene_midpoints_and_stays_bounded():
@@ -309,6 +330,7 @@ def test_analyze_reference_video_returns_evidence_and_coverage(tmp_path, monkeyp
     assert progress[-1] == ("complete", 1.0)
     assert [value for _, value in progress] == sorted(value for _, value in progress)
     assert result.status == "complete"
+    assert any("brief" in item.lower() and "frames" in item.lower() for item in result.limitations)
     assert result.coverage == {
         "media_probe": 1.0,
         "scene_detection": 1.0,
@@ -354,7 +376,8 @@ def test_analyze_reference_video_preserves_partial_results(tmp_path, monkeypatch
     assert result.coverage["scene_detection"] == 0.0
     assert result.coverage["frame_sampling"] == 0.5
     assert len(result.samples) == 1
-    assert len(result.limitations) == 3
+    assert len(result.limitations) == 4
+    assert any("brief captions" in item for item in result.limitations)
 
 
 

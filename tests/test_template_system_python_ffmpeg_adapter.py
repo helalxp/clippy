@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 from PIL import ImageChops, ImageStat
 import shutil
 import subprocess
@@ -725,7 +726,10 @@ def test_text_overlay_file_is_literal_and_uses_configured_style(tmp_path):
     assert "Percent" not in filter_value
     assert filter_value.startswith(",drawtext=textfile=")
     assert "expansion=none" in filter_value
-    assert "font='DejaVu Sans'" in filter_value
+    if os.name == "nt":
+        assert "fontfile=" in filter_value
+    else:
+        assert "font='DejaVu Sans'" in filter_value
     assert "text_align=right+middle" in filter_value
     assert "boxcolor=0x123456@1.0000" in filter_value
 

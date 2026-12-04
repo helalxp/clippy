@@ -68,4 +68,9 @@ $bundleDir = Join-Path $tauriDir "target\release\bundle\nsis"
 if (-not (Test-Path $bundleDir)) {
     throw "Expected NSIS output directory was not created: $bundleDir"
 }
-Get-ChildItem $bundleDir -Filter "*.exe" | Select-Object -ExpandProperty FullName
+$version = (Get-Content (Join-Path $repoRoot 'VERSION') -Raw).Trim()
+$installer = Join-Path $bundleDir "Clippy_${version}_x64-setup.exe"
+if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+    throw "Expected installer was not created: $installer"
+}
+Write-Host "Installer built: $installer"

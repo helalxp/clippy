@@ -61,6 +61,7 @@ export const SUBTITLE_FONTS: Record<string, string> = {
   Georgia: "Georgia, 'Times New Roman', serif",
   "Courier New": "'Courier New', Courier, monospace",
   Anton: `'${ANTON_FONT_FAMILY}', Impact, sans-serif`,
+  Montserrat: `'${MONTSERRAT_FONT_FAMILY}', 'Montserrat', sans-serif`,
   "Montserrat ExtraBold": `'${MONTSERRAT_FONT_FAMILY}', 'Montserrat', sans-serif`,
 };
 

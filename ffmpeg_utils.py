@@ -271,6 +271,22 @@ def blurred_backdrop(out_w, out_h, sigma):
     )
 
 
+def template_backdrop(out_w, out_h, default_sigma, background=None):
+    """Choose a validated reference background or the normal blurred fill."""
+    if not background or background.get("mode") == "original":
+        return blurred_backdrop(out_w, out_h, default_sigma)
+    if background.get("mode") == "solid":
+        import re
+        color = background.get("color") or ""
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+            raise ValueError("invalid template background color")
+        return f"scale={out_w}:{out_h},drawbox=color=0x{color[1:]}:t=fill"
+    if background.get("mode") == "blur":
+        radius = float(background.get("blur_radius_ratio", 0.035))
+        return blurred_backdrop(out_w, out_h, max(1, min(50, round(min(out_w, out_h) * radius))))
+    raise ValueError("unsupported template background")
+
+
 def escape_filter_value(value):
     r"""Escape a path/value for use inside a quoted FFmpeg filter argument.
 

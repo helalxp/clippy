@@ -602,6 +602,9 @@ def _clips_actually_rendered(job_id, output_dir, base_name, clips):
     ready_files = (jobs.get(job_id) or {}).get('ready_files') or {}
     kept = []
     for i, clip in enumerate(clips):
+        if clip.get('template_application_error'):
+            print(f"⚠️ Clip {i + 1} of {job_id} could not apply its template — dropping it from the result.")
+            continue
         clip_filename = (ready_files.get(i)
                          or _canonical_clip_file(output_dir, base_name, i))
         clip_path = os.path.join(output_dir, clip_filename)
@@ -698,6 +701,22 @@ def _media_guard(path: str) -> bool:
     return not watermarked.job_is_marked(os.path.join(OUTPUT_DIR, job_id))
 
 
+def _template_caption_fonts_dir(clip, output_dir, font_name):
+    application = clip.get('template_application') or {}
+    caption = (application.get('resolved_recipe') or {}).get('captions') or {}
+    asset_id = caption.get('font_asset_id')
+    if not asset_id or caption.get('font_family') != font_name:
+        return None
+    from template_system.storage import LocalTemplateStorage
+    root = Path(output_dir) / 'templates'
+    if not root.is_dir():
+        raise RuntimeError('The template font is no longer available.')
+    asset, path = LocalTemplateStorage(root).get_asset(application['template_id'], asset_id)
+    if not asset.media_type.startswith('font/'):
+        raise ValueError('The template caption asset is not a font.')
+    return str(path.parent)
+
+
 def _reapply_captions(job_id, clip_index, video_path):
     """Re-burn the default captions onto a freshly derived file.
 
@@ -734,6 +753,11 @@ def _reapply_captions(job_id, clip_index, video_path):
                                            transcript.get('language', 'en'))
             start, end = 0.0, transcript['segments'][0]['end']
         if clip.get('caption_style'):
+            fonts_dir = _template_caption_fonts_dir(clip, os.path.dirname(video_path),
+                                                   clip['caption_style'].get('font_name'))
+            if fonts_dir:
+                return _restyle_captions(video_path, transcript, start, end,
+                                         clip['caption_style'], clip.get('layout_ranges'), fonts_dir=fonts_dir)
             return _restyle_captions(video_path, transcript, start, end,
                                      clip['caption_style'],
                                      clip.get('layout_ranges'))
@@ -754,7 +778,7 @@ CAPTION_STYLE_FIELDS = (
     "style", "position", "font_size", "font_name", "font_color",
     "border_color", "border_width", "bg_color", "bg_opacity",
     "highlight_color", "effect", "base_opacity", "uppercase", "reveal",
-    "shadow", "max_chars", "max_duration")
+    "shadow", "max_chars", "max_duration", "margin_v")
 
 
 def _words_transcript(words, language="en"):
@@ -773,7 +797,7 @@ def _words_transcript(words, language="en"):
 
 
 def _burn_caption_style(video_path, out_path, sub_path, transcript, start, end,
-                        style, split_ranges=None):
+                        style, split_ranges=None, fonts_dir=None):
     """Generate the caption file for ``style`` (CAPTION_STYLE_FIELDS, a
     missing field takes the SubtitleRequest default) and burn it onto
     ``video_path``. Returns False when no words fall in the range."""
@@ -797,22 +821,25 @@ def _burn_caption_style(video_path, out_path, sub_path, transcript, start, end,
             opts["max_chars"] = max_chars
         if max_duration is not None:
             opts["max_duration"] = max_duration
+        if s['margin_v'] is not None:
+            opts['margin_v'] = max(0, min(120, int(s['margin_v'])))
         ok = generate_ass(transcript, start, end, sub_path, **opts)
     else:
         ok = generate_srt(transcript, start, end, sub_path,
                           max_chars or 20, max_duration or 2.0)
     if not ok:
         return False
+    font_options = {'fonts_dir': fonts_dir} if fonts_dir else {}
     burn_subtitles(video_path, sub_path, out_path,
                    alignment=s["position"], fontsize=s["font_size"],
                    font_name=s["font_name"], font_color=s["font_color"],
                    border_color=s["border_color"], border_width=s["border_width"],
-                   bg_color=s["bg_color"], bg_opacity=s["bg_opacity"])
+                   bg_color=s["bg_color"], bg_opacity=s["bg_opacity"], **font_options)
     return True
 
 
 def _restyle_captions(video_path, transcript, start, end, style,
-                      layout=None):
+                      layout=None, fonts_dir=None):
     """Burn a recorded caption style next to ``video_path`` with the naming
     auto_caption_clip uses (``subtitled_<ts>_<file>``, so the walk-backs find
     the clean file). Returns the captioned path, or None (no words, failure)."""
@@ -828,8 +855,9 @@ def _restyle_captions(video_path, transcript, start, end, style,
         output_dir, f"subtitled_{generation_id}_{os.path.basename(video_path)}")
     seams = layout_ranges.split_ranges(layout or layout_ranges.read(video_path))
     try:
+        font_options = {'fonts_dir': fonts_dir} if fonts_dir else {}
         if not _burn_caption_style(video_path, out_path, sub_path, transcript,
-                                   start, end, style, seams):
+                                   start, end, style, seams, **font_options):
             return None
         return out_path
     except Exception as e:
@@ -844,8 +872,54 @@ def _recut_captioner(clip):
     style = clip.get('caption_style')
     if not style:
         return None
-    return lambda path, transcript, start, end: _restyle_captions(
-        path, transcript, start, end, style)
+    def caption(path, transcript, start, end):
+        fonts_dir = _template_caption_fonts_dir(clip, os.path.dirname(path), style.get('font_name'))
+        options = {'fonts_dir': fonts_dir} if fonts_dir else {}
+        return _restyle_captions(path, transcript, start, end, style, **options)
+    return caption
+
+
+def _template_recut_options(clip, output_dir, transcript, duration, *, reframe):
+    """Rebuild template layers on recuts without replacing user caption edits."""
+    application = clip.get('template_application')
+    if not application:
+        return {}
+    from template_system.generation import read_reference_layout, render_generated_layers, watermark_clean_base
+    from template_system.storage import LocalTemplateStorage
+
+    snapshot_root = Path(output_dir) / 'templates'
+    if not snapshot_root.is_dir():
+        raise RuntimeError('The saved template for this clip is unavailable; its styling cannot be safely rebuilt.')
+    storage = LocalTemplateStorage(snapshot_root)
+    template_id = application['template_id']
+    hook = clip.get('auto_hook') or {}
+    layout = read_reference_layout(storage, template_id) if reframe else None
+    background = application.get('reference_background') if reframe else None
+
+    def apply_layers(path):
+        watermark = Path(output_dir) / 'custom_watermark.png'
+        base_processor = None
+        if reframe and watermark.is_file():
+            from main import apply_custom_watermark
+            base_processor = lambda base: watermark_clean_base(base, watermark, apply_custom_watermark)
+        result = render_generated_layers(
+            storage, template_id, path, transcript or {}, 0, duration, hook.get('text', ''),
+            recipe_override=application['resolved_recipe'], render_visuals=reframe,
+            render_hook=bool(hook.get('template')), render_captions=False, base_processor=base_processor,
+            background_applied=bool(background))
+        output = str(result.output_path)
+        if hook.get('text') and not hook.get('template'):
+            from hooks import add_hook_to_video
+            target = os.path.join(output_dir, f"hooked_{time.time_ns()}_{os.path.basename(output)}")
+            add_hook_to_video(output, hook['text'], target,
+                position=hook.get('position') or 'auto',
+                font_scale={'S': 0.8, 'M': 1.0, 'L': 1.3}.get(hook.get('size'), 1.0),
+                duration=hook.get('duration_seconds'), style=hook.get('style') or 'pill',
+                font=hook.get('font'), layout_ranges=clip.get('layout_ranges'))
+            output = target
+        return output
+
+    return {'postprocessor': apply_layers, 'template_layout': layout, 'template_background': background}
 
 
 def _recover_jobs_from_disk():
@@ -3106,6 +3180,7 @@ def _public_template_system_document(document) -> Dict[str, Any]:
         "tags": list(document.tags),
         "updated_at": document.updated_at.isoformat(),
         "origin": document.origin.model_dump(mode="json"),
+        "analysis_limitations": list(document.analysis.limitations),
         "capabilities": [item.model_dump(mode="json") for item in document.capabilities],
         "recipe": document.recipe.model_dump(mode="json"),
     }
@@ -3393,6 +3468,22 @@ async def update_template_analysis_review(
 
 
 
+class TemplateAnalysisLayoutRequest(BaseModel):
+    composition_id: str = Field(min_length=1, max_length=80)
+
+
+@app.patch("/api/template-analysis/jobs/{job_id}/layout")
+async def choose_template_analysis_layout(job_id: str, request: TemplateAnalysisLayoutRequest):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    try:
+        return {"review": _template_analysis_store().choose_composition(job_id, request.composition_id)}
+    except (FileNotFoundError, KeyError):
+        raise HTTPException(status_code=404, detail="The requested analysis or layout was not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 class TemplateAnalysisDraftRequest(BaseModel):
     class Config:
         extra = "forbid"
@@ -3482,6 +3573,27 @@ async def get_template_system_compatibility(template_id: str):
         "revision": document.revision,
         "reports": reports,
     }
+
+
+@app.post("/api/template-analysis/jobs/{job_id}/retry-ai", status_code=202)
+async def retry_template_analysis_ai(job_id: str, request: Request):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    api_key = await resolve_gemini(request)
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Save your Gemini API key in Settings before retrying.")
+    active = _TEMPLATE_ANALYSIS_TASKS.get(job_id)
+    if active is not None and not active.done():
+        raise HTTPException(status_code=409, detail="This analysis is already running.")
+    store = _template_analysis_store()
+    try:
+        job = store.queue_ai_retry(job_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Template analysis job not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _schedule_template_analysis_job(job_id, api_key)
+    return {"job": _public_template_analysis_job(store, job, include_report=True)}
 
 
 @app.post("/api/template-analysis/jobs/{job_id}/cancel")
@@ -3752,6 +3864,8 @@ async def process_endpoint(
     max_minutes: Optional[str] = Form(None),
     caption_spec: Optional[str] = Form(None),
     hook_spec: Optional[str] = Form(None),
+    template_id: Optional[str] = Form(None),
+    template_revision: Optional[str] = Form(None),
 ):
     _assert_data_storage_available()
     ack_flag = str(acknowledged).lower() in ("1", "true", "yes")
@@ -3788,6 +3902,23 @@ async def process_endpoint(
         max_minutes = body.get("max_minutes")
         caption_spec = body.get("caption_spec")
         hook_spec = body.get("hook_spec")
+        template_id = body.get("template_id")
+        template_revision = body.get("template_revision")
+
+    if template_id is not None or template_revision is not None:
+        _reference_templates_local_only()
+        if (not isinstance(template_id, str) or not isinstance(template_revision, (str, int))
+                or isinstance(template_revision, bool) or not str(template_revision).isdigit()
+                or int(template_revision) < 1):
+            raise HTTPException(status_code=400, detail="Select a template and its revision.")
+        template_revision = int(template_revision)
+        from template_system.storage import TemplateNotFound
+        try:
+            selected_template = await asyncio.to_thread(_template_system_storage().get, template_id)
+        except (TemplateNotFound, ValueError):
+            raise HTTPException(status_code=404, detail="Template not found.") from None
+        if selected_template.revision != template_revision:
+            raise HTTPException(status_code=409, detail="The template changed; select it again.")
 
     # Community Highlights is a local desktop-only source until its managed-cloud
     # credential and media ownership model is deliberately designed.
@@ -3910,6 +4041,18 @@ async def process_endpoint(
     # running this server. Every job then dies on `import cv2`. The quality
     # probe above already gets this right.
     cmd = [sys.executable, "-u", "main.py"] # -u for unbuffered
+    if template_id is not None:
+        from template_system.generation import snapshot_template
+        try:
+            await asyncio.to_thread(snapshot_template, _template_system_storage(), template_id,
+                                    template_revision, Path(job_output_dir))
+        except ValueError as error:
+            shutil.rmtree(job_output_dir, ignore_errors=True)
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except Exception:
+            shutil.rmtree(job_output_dir, ignore_errors=True)
+            raise
+        cmd.extend(["--template-id", template_id])
     env = child_env()
     if not paid_allowed:
         # Daily paid-proxy budget hit: this job runs on the free routes only.
@@ -5119,6 +5262,7 @@ class SubtitleRequest(BaseModel):
     # keeps the generator's defaults, which is what old clients send.
     max_chars: Optional[int] = None
     max_duration: Optional[float] = None
+    margin_v: Optional[int] = None
     # Named look (subtitles.CAPTION_PRESETS); any field sent explicitly
     # alongside it overrides that field of the preset.
     preset: Optional[str] = None
@@ -5127,6 +5271,36 @@ class SubtitleRequest(BaseModel):
     # instead of regenerating from the stored transcript — without this, text
     # edits in the modal were silently discarded on the server render path.
     words: Optional[List[CaptionWordIn]] = None
+
+
+@app.get("/api/clip/{job_id}/{clip_index}/template-font")
+async def get_clip_template_font(job_id: str, clip_index: int, request: Request):
+    """Serve only the verified caption font attached to this job's template."""
+    if job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+    await _assert_job_owner(request, jobs[job_id])
+    output_dir = Path(OUTPUT_DIR) / job_id
+    metadata_files = sorted(output_dir.glob('*_metadata.json'))
+    if not metadata_files:
+        raise HTTPException(status_code=404, detail="Clip metadata not found")
+    with metadata_files[0].open(encoding='utf-8') as handle:
+        clips = json.load(handle).get('shorts', [])
+    if clip_index < 0 or clip_index >= len(clips):
+        raise HTTPException(status_code=404, detail="Clip not found")
+    application = clips[clip_index].get('template_application') or {}
+    caption = (application.get('resolved_recipe') or {}).get('captions') or {}
+    asset_id = caption.get('font_asset_id')
+    root = output_dir / 'templates'
+    if not asset_id or not root.is_dir():
+        raise HTTPException(status_code=404, detail="Template caption font not found")
+    from template_system.storage import LocalTemplateStorage, TemplateNotFound
+    try:
+        asset, path = LocalTemplateStorage(root).get_asset(application.get('template_id'), asset_id)
+    except (TemplateNotFound, FileNotFoundError, ValueError):
+        raise HTTPException(status_code=404, detail="Template caption font not found") from None
+    if not asset.media_type.startswith('font/'):
+        raise HTTPException(status_code=404, detail="Template caption font not found")
+    return FileResponse(str(path), media_type=asset.media_type)
 
 
 @app.get("/api/clip/{job_id}/{clip_index}/transcript")
@@ -5438,6 +5612,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                     if req.reapply_captions else None)
 
     def run_recut():
+        template_options = _template_recut_options(clip, output_dir, v_transcript, total, reframe=not fast)
         if fast:
             return recut.perform_recut(
                 input_path=canonical_path,
@@ -5445,7 +5620,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                     segments, canonical_range['start'], canonical_range['end']),
                 output_dir=output_dir, clean_name=clean_name,
                 reframe=False, captions_transcript=v_transcript,
-                captioner=_recut_captioner(clip))
+                captioner=_recut_captioner(clip), **template_options)
         return recut.perform_recut(
             input_path=source_path, segments=segments,
             output_dir=output_dir, clean_name=clean_name,
@@ -5455,7 +5630,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
             captioner=_recut_captioner(clip),
             # Trim the source's own subtitles only when ours go back on.
             subtitle_band=(data.get('source_subtitle_band')
-                           if v_transcript else None))
+                           if v_transcript else None), **template_options)
 
     try:
         loop = asyncio.get_event_loop()
@@ -6042,6 +6217,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
     clean_name = f"{base_name}_clip_{req.clip_index + 1}.mp4"
 
     def run():
+        template_options = _template_recut_options(clip, output_dir, v_transcript, total, reframe=True)
         return recut.perform_recut(
             input_path=source_path, segments=segments,
             output_dir=output_dir, clean_name=clean_name,
@@ -6052,7 +6228,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
             captioner=_recut_captioner(clip),
             # Trim the source's own subtitles only when ours go back on.
             subtitle_band=(data.get('source_subtitle_band')
-                           if v_transcript else None))
+                           if v_transcript else None), **template_options)
 
     try:
         loop = asyncio.get_event_loop()
@@ -6448,7 +6624,8 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
             # recorded below is the look that was burned here.
             success = await asyncio.get_event_loop().run_in_executor(
                 None, _burn_caption_style, input_path, output_path, srt_path,
-                sub_transcript, sub_start, sub_end, caption_style, seam_ranges)
+                sub_transcript, sub_start, sub_end, caption_style, seam_ranges,
+                _template_caption_fonts_dir(clip_data, output_dir, req.font_name))
             if not success:
                 raise HTTPException(status_code=400, detail="No words found for this clip range.")
         
@@ -6466,7 +6643,13 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     # 3. Update Result and Metadata
     # Update InMemory Jobs
     if req.clip_index < len(job['result']['clips']):
-         job['result']['clips'][req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+         mem_clip = job['result']['clips'][req.clip_index]
+         mem_clip['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+         mem_clip['caption_style'] = caption_style
+         if caption_words:
+             mem_clip['caption_words'] = caption_words
+         else:
+             mem_clip.pop('caption_words', None)
     
     # Update Metadata on Disk (Persistence)
     try:
@@ -6677,7 +6860,7 @@ async def add_hook(req: HookRequest, request: Request):
     else:
         clip_data['auto_hook'] = {
             "text": req.text, "style": req.style, "font": req.font, "position": req.position,
-            "duration_seconds": req.duration_seconds,
+            "duration_seconds": req.duration_seconds, "size": req.size,
         }
 
     # Update Persistence (Same logic as subtitles)

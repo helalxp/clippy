@@ -17,7 +17,9 @@ from template_system.reference_drafts import (
     save_reviewed_reference_template,
 )
 from template_system.reference_report import (
+    CompositionObservation,
     EvidenceFrame,
+    FontCandidate,
     NormalizedBox,
     ReferenceStyleReport,
     TextRegionObservation,
@@ -171,6 +173,68 @@ def test_saves_reviewed_template_with_corrections_and_portable_evidence(tmp_path
     assert template_storage.get_asset(document.id, "reference_report")[1].is_file()
 
 
+def test_accepted_caption_uses_the_best_estimated_font_with_a_warning(tmp_path):
+    store, job, report = _create_reviewable_job(tmp_path)
+    caption = report.text_regions[0]
+    typography = caption.typography.model_copy(update={"font_candidates": [
+        FontCandidate(family="Arial", confidence="low"),
+        FontCandidate(family="Montserrat", confidence="high"),
+    ]})
+    revised = report.model_copy(update={"text_regions": [caption.model_copy(update={"typography": typography})]})
+    wrapper = store.get_report(job["id"])
+    wrapper["ai_report"] = revised.model_dump(mode="json")
+    store.save_report(job["id"], wrapper)
+    apply_review_decision(store, job["id"], ReviewDecisionRequest(
+        target_type="text_regions", target_id="caption-main", decision="accepted"))
+    document = save_reviewed_reference_template(store, LocalTemplateStorage(tmp_path / "templates"), job["id"])
+    assert document.recipe.captions.font_family == "Montserrat"
+    assert any("estimated" in note.lower() and "font" in note.lower() for note in document.analysis.limitations)
+
+
+def test_accepted_hook_style_does_not_require_reading_reference_words(tmp_path):
+    store, job, report = _create_reviewable_job(tmp_path)
+    hook = TextRegionObservation(id='hook-main', role='hook', visible_text=None,
+        box=NormalizedBox(x=0.1, y=0.05, width=0.8, height=0.15),
+        typography=TypographyObservation(fill_color='#FFFF00'),
+        evidence=[EvidenceFrame(asset_id='reference_frame_001', timestamp_ms=1000)], confidence='high')
+    wrapper = store.get_report(job['id'])
+    wrapper['ai_report'] = report.model_copy(update={'text_regions': [hook]}).model_dump(mode='json')
+    store.save_report(job['id'], wrapper)
+    apply_review_decision(store, job['id'], ReviewDecisionRequest(
+        target_type='text_regions', target_id='hook-main', decision='accepted'))
+    document = save_reviewed_reference_template(store, LocalTemplateStorage(tmp_path / 'templates'), job['id'])
+    assert document.recipe.hook.enabled is True
+    assert document.recipe.hook.text_source == 'generated'
+    assert document.recipe.hook.text == ''
+    assert document.recipe.hook.color == '#FFFF00'
+
+
+def test_old_saved_draft_recovers_accepted_hook_style_from_its_archive(tmp_path):
+    from template_system.generation import apply_saved_hook_style
+    from template_system.models import HookRecipe
+    store, job, report = _create_reviewable_job(tmp_path)
+    hook = TextRegionObservation(id='hook-main', role='hook', visible_text=None,
+        box=NormalizedBox(x=0.1, y=0.05, width=0.8, height=0.15),
+        typography=TypographyObservation(fill_color='#FFFF00'),
+        evidence=[EvidenceFrame(asset_id='reference_frame_001', timestamp_ms=1000)], confidence='high')
+    wrapper = store.get_report(job['id'])
+    wrapper['ai_report'] = report.model_copy(update={'text_regions': [hook]}).model_dump(mode='json')
+    store.save_report(job['id'], wrapper)
+    apply_review_decision(store, job['id'], ReviewDecisionRequest(
+        target_type='text_regions', target_id='hook-main', decision='accepted'))
+    storage = LocalTemplateStorage(tmp_path / 'templates')
+    document = save_reviewed_reference_template(store, storage, job['id'])
+    old = document.model_copy(update={
+        'recipe': document.recipe.model_copy(update={'hook': HookRecipe()}),
+        'analysis': document.analysis.model_copy(update={'limitations': [
+            'Accepted hook finding hook-main had missing or overlong text; it was not enabled in the recipe.']})})
+    adapted, warnings = apply_saved_hook_style(storage, old)
+    assert adapted.recipe.hook.enabled is True
+    assert adapted.recipe.hook.text_source == 'generated'
+    assert adapted.recipe.hook.color == '#FFFF00'
+    assert warnings
+
+
 def test_reviewed_template_package_round_trips_reference_report_asset(tmp_path):
     store, job, _report = _create_reviewable_job(tmp_path)
     apply_review_decision(
@@ -204,6 +268,24 @@ def test_draft_requires_an_accepted_finding(tmp_path):
         save_reviewed_reference_template(store, storage, job["id"])
 
     assert storage.list() == []
+
+
+def test_saved_draft_warns_when_accepted_layout_cannot_be_recreated(tmp_path):
+    store, job, report = _create_reviewable_job(tmp_path)
+    composition = CompositionObservation(
+        id="stacked-layout", kind="stacked", description="Camera above gameplay",
+        evidence=[EvidenceFrame(asset_id="reference_frame_001", timestamp_ms=1000)],
+        confidence="high",
+    )
+    wrapper = store.get_report(job["id"])
+    wrapper["ai_report"] = report.model_copy(update={"compositions": [composition]}).model_dump(mode="json")
+    store.save_report(job["id"], wrapper)
+    apply_review_decision(store, job["id"], ReviewDecisionRequest(
+        target_type="compositions", target_id="stacked-layout", decision="accepted",
+    ))
+
+    document = save_reviewed_reference_template(store, LocalTemplateStorage(tmp_path / "templates"), job["id"])
+    assert any("not converted into a layout recipe" in item for item in document.analysis.limitations)
 
 
 def test_draft_refuses_missing_or_tampered_evidence(tmp_path):
@@ -257,3 +339,5 @@ def test_api_saves_and_lists_local_template_drafts(tmp_path, monkeypatch):
     assert saved["template"]["name"] == "API-created template"
     assert len(listed["templates"]) == 1
     assert listed["templates"][0]["id"] == saved["template"]["id"]
+    assert listed["templates"][0]["analysis_limitations"] == template_storage.get(saved["template"]["id"]).analysis.limitations
+    assert any("only supported, accepted findings" in item for item in listed["templates"][0]["analysis_limitations"])

@@ -36,7 +36,7 @@ InterpretationProperty = Literal[
     "captions.outline_ratio", "captions.shadow_ratio", "captions.position",
     "captions.anchor_x", "captions.anchor_y", "captions.max_lines",
     "captions.word_highlight", "captions.uppercase", "captions.reveal_by_word",
-    "hook.enabled", "hook.text", "hook.font_family", "hook.font_size_ratio", "hook.color",
+    "hook.enabled", "hook.text", "hook.text_source", "hook.font_family", "hook.font_size_ratio", "hook.color",
     "hook.background_color", "hook.position", "hook.anchor_x", "hook.anchor_y",
     "hook.entrance", "hook.start_seconds", "hook.duration_seconds",
     "background.mode", "background.color", "background.blur_radius_ratio",
@@ -146,6 +146,7 @@ class CaptionRecipe(ContractModel):
 class HookRecipe(ContractModel):
     enabled: bool = False
     text: str = Field(default="", max_length=240)
+    text_source: Literal["literal", "generated"] = "literal"
     font_family: str = Field(default="Arial", min_length=1, max_length=120)
     font_asset_id: str | None = None
     font_size_ratio: float = Field(default=0.06, gt=0, le=0.2)
@@ -160,7 +161,7 @@ class HookRecipe(ContractModel):
 
     @model_validator(mode="after")
     def enabled_hook_has_text(self) -> "HookRecipe":
-        if self.enabled and not self.text:
+        if self.enabled and not self.text and self.text_source != "generated":
             raise ValueError("an enabled hook must contain non-empty text")
         return self
 

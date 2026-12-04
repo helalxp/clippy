@@ -28,11 +28,31 @@ import punch_in
 import screencast_layout
 import layout_ranges
 import split_layout
-from ffmpeg_utils import (video_encode_args, blurred_backdrop, escape_filter_value,
+from ffmpeg_utils import (video_encode_args, blurred_backdrop, template_backdrop, escape_filter_value,
                           QUALITY_FAST, METADATA_SCRUB)
 from ffmpeg_threads import popen_ffmpeg, run_ffmpeg
 
 ANALYSIS_MAX_WIDTH = 640
+
+
+def reference_inset_scenes(video_path, scene_boundaries, strategies):
+    """Apply the reference's camera layout only where a stable inset exists."""
+    try:
+        box = camera_inset.detect(video_path)
+        if not box:
+            return {}
+        if camera_inset.confirm_webcam(video_path, box) is not True:
+            print("   ℹ️ The detected corner region was not confirmed as a live camera.")
+            return {}
+        result = {}
+        for index, (start, end) in enumerate(scene_boundaries):
+            if end > start and camera_inset.present_in_scene(video_path, box, start, end):
+                strategies[index] = "INSET"
+                result[start] = box
+        return result
+    except Exception as error:
+        print(f"   ⚠️ Reference camera detection unavailable ({error}); using the source layout.")
+        return {}
 
 
 # Short-form platforms (TikTok / Reels / Shorts) expect a 1080-wide vertical
@@ -137,7 +157,7 @@ def full_width_content_height(orig_w, orig_h, out_w):
     return fg_h + (fg_h % 2)
 
 
-def general_filtergraph(out_w, out_h, content_h=None, orig_w=None, orig_h=None):
+def general_filtergraph(out_w, out_h, content_h=None, orig_w=None, orig_h=None, template_background=None):
     """Blurred-background 'general shot' layout: bg fills the frame (centre-
     cropped, blurred), fg is scaled to a readable share of the height and
     centred, overflowing the sides rather than floating small in the middle.
@@ -159,7 +179,7 @@ def general_filtergraph(out_w, out_h, content_h=None, orig_w=None, orig_h=None):
     fg_h += fg_h % 2
     return (
         f"[0:v]split=2[bga][fga];"
-        f"[bga]{blurred_backdrop(out_w, out_h, 12)}[bg];"
+        f"[bga]{template_backdrop(out_w, out_h, 12, template_background)}[bg];"
         # Scale by HEIGHT, then trim any overflow to the output width. crop
         # centres by default, and min() makes it a no-op when the scaled source
         # is already narrower than the frame (portrait/square sources).
@@ -565,7 +585,8 @@ def screen_ranges(input_video, scenes, fps, strategies):
 
 
 def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
-           force_strategy=None, crop_overrides=None, watermark=False):
+           force_strategy=None, crop_overrides=None, watermark=False, template_layout=None,
+           template_background=None):
     """Full v2 reframe of one clip. Raises on failure (caller falls back).
 
     ``content_ranges`` pins which stretches (in this clip's timeline) show a
@@ -729,6 +750,15 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
     if inset_count:
         print(f"   📹 Camera-inset layout on {inset_count} scene(s)")
 
+    template_insets = {}
+    if template_layout is not None and not passthrough and not force_strategy:
+        template_insets = reference_inset_scenes(input_video, scene_boundaries, strategies)
+        insets.update(template_insets)
+        for start_f in template_insets:
+            splits.pop(start_f, None)
+        if not template_insets:
+            print("   ℹ️ No camera inset detected; adapting the template to the source layout.")
+
     # The crop geometry comes from the SOURCE dims only — SmoothedCameraman
     # derives crop_width/crop_height from video_width/video_height and never
     # reads the output pair. So out_w/out_h being the (possibly upscaled)
@@ -788,7 +818,10 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
 
             if strategy == 'INSET':
                 graph = camera_inset.inset_filtergraph(
-                    orig_w, orig_h, out_w, out_h, insets.get(start_f, inset))
+                    orig_w, orig_h, out_w, out_h, insets.get(start_f, inset),
+                    camera_ratio=template_layout.camera_ratio if start_f in template_insets else None,
+                    camera_on_top=template_layout.camera_on_top if start_f in template_insets else False,
+                    template_background=template_background)
             elif strategy == 'SCREENCAST':
                 graph = screencast_layout.screencast_filtergraph(
                     orig_w, orig_h, out_w, out_h, screencasts[start_f])
@@ -798,14 +831,16 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
             elif strategy == 'WIDE':
                 graph = general_filtergraph(
                     out_w, out_h,
-                    full_width_content_height(orig_w, orig_h, out_w))
+                    full_width_content_height(orig_w, orig_h, out_w),
+                    template_background=template_background)
             elif strategy == 'SPLIT':
                 left, right = splits[start_f]
                 graph = split_layout.split_filtergraph(
                     orig_w, orig_h, out_w, out_h, left, right)
             elif strategy == 'GENERAL':
                 graph = general_filtergraph(out_w, out_h,
-                                            orig_w=orig_w, orig_h=orig_h)
+                                            orig_w=orig_w, orig_h=orig_h,
+                                            template_background=template_background)
             else:
                 seg_xs = [x if x is not None else 0 for x in xs[start_f:end_f]]
                 cmd_path = os.path.join(workdir, f"cmd_{idx:03d}.txt")

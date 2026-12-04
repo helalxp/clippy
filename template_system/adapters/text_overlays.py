@@ -7,6 +7,7 @@ from pathlib import Path
 from ffmpeg_utils import escape_filter_value
 
 from ..models import CanvasRecipe, OverlayRecipe
+from .font_lookup import windows_font
 
 
 def _color(value: str, opacity: float) -> str:
@@ -43,6 +44,8 @@ def write_text_overlay(
     text_value = escape_filter_value(str(path.resolve()))
 
     parts = ["drawtext", f"textfile='{text_value}'", "expansion=none"]
+    if font_path is None:
+        font_path, _ = windows_font(overlay.font_family)
     if font_path is not None:
         font = Path(font_path).expanduser().resolve(strict=True)
         if not font.is_file():
@@ -89,4 +92,4 @@ def write_text_overlay(
     else:
         parts.append("box=0")
 
-    return "," + ":".join(parts)
+    return ",drawtext=" + ":".join(parts[1:])

@@ -397,7 +397,7 @@ def choose_sample_timestamps(
     *,
     max_samples: int = 24,
 ) -> list[float]:
-    """Choose reproducible scene-midpoint samples with bounded uniform coverage."""
+    """Choose bounded opening, cut-adjacent and broadly distributed samples."""
     if not math.isfinite(duration_seconds) or duration_seconds <= 0:
         raise ValueError("duration_seconds must be positive and finite")
     if not 1 <= max_samples <= 64:
@@ -407,32 +407,32 @@ def choose_sample_timestamps(
         float(value) for value in scene_boundaries_seconds
         if math.isfinite(float(value)) and 0 < float(value) < duration_seconds
     })
-    if not boundaries:
-        return [
-            duration_seconds * (index + 0.5) / max_samples
-            for index in range(max_samples)
-        ]
+    # Reserve at least half the budget for broad coverage when many cuts exist.
+    cut_budget = (max_samples - 1) // 4
+    if len(boundaries) > cut_budget and cut_budget:
+        if cut_budget == 1:
+            boundaries = [boundaries[len(boundaries) // 2]]
+        else:
+            boundaries = [boundaries[round(i * (len(boundaries) - 1) / (cut_budget - 1))] for i in range(cut_budget)]
+    elif not cut_budget:
+        boundaries = []
 
-    edges = [0.0, *boundaries, duration_seconds]
-    midpoints = [(left + right) / 2 for left, right in zip(edges, edges[1:]) if right > left]
-    uniform = [
-        duration_seconds * (index + 0.5) / max_samples
-        for index in range(max_samples)
-    ]
-    candidates = sorted(midpoints + uniform)
-    unique: list[float] = []
+    candidates = [min(0.5, duration_seconds / 2)]
+    for boundary in boundaries:
+        offset = min(0.2, boundary / 2, (duration_seconds - boundary) / 2)
+        candidates.extend((boundary - offset, boundary + offset))
+    remaining = max_samples - len(candidates)
+    if remaining:
+        candidates.extend(duration_seconds * (index + 0.5) / remaining for index in range(remaining))
+
+    chosen = []
+    milliseconds = set()
     for value in candidates:
-        if not unique or value - unique[-1] > 0.1:
-            unique.append(value)
-    if len(unique) <= max_samples:
-        return unique
-    if max_samples == 1:
-        return [unique[len(unique) // 2]]
-    indices = [
-        round(index * (len(unique) - 1) / (max_samples - 1))
-        for index in range(max_samples)
-    ]
-    return [unique[index] for index in indices]
+        timestamp_ms = round(value * 1000)
+        if 0 < value < duration_seconds and timestamp_ms not in milliseconds:
+            chosen.append(value)
+            milliseconds.add(timestamp_ms)
+    return sorted(chosen)
 
 
 def _png_dimensions(payload: bytes) -> tuple[int, int]:
@@ -546,7 +546,9 @@ def analyze_reference_video(
     report("probing", 0.02)
     probe = probe_media(video_path, ffprobe_bin=ffprobe_bin)
     report("probed", 0.12)
-    limitations: list[str] = []
+    limitations: list[str] = [
+        "Visual analysis uses sampled frames; brief captions, cuts, or effects between frames may be missed."
+    ]
     scene_ok = True
     report("scene_detection", 0.16)
     try:

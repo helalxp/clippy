@@ -39,6 +39,7 @@ export interface SubtitleConfig {
   // Line budget, mirrors the burn's max_chars / max_duration.
   maxChars?: number;
   maxDurationMs?: number;
+  marginRatio?: number;
 }
 
 // --- Hook config ---
@@ -119,6 +120,7 @@ export const subtitleStyleSchema = z.object({
 export const subtitleConfigSchema = z.object({
   captions: z.array(captionWordSchema),
   position: z.enum(["top", "middle", "bottom"]),
+  marginRatio: z.number().min(0).max(0.5).optional(),
   style: subtitleStyleSchema,
 });
 

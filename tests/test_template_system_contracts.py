@@ -37,6 +37,14 @@ def test_enabled_hook_requires_text():
         })
 
 
+def test_generated_hook_reports_that_clip_text_is_required():
+    from template_system.capabilities import check_compatibility
+    recipe = TemplateRecipe.model_validate({'hook': {'enabled': True, 'text_source': 'generated'}})
+    report = check_compatibility(recipe, 'python_ffmpeg')
+    assert report.status == 'partial'
+    assert any(item.feature == 'hook' and 'clip' in item.explanation.lower() for item in report.approximate)
+
+
 def test_overlay_asset_reference_must_resolve():
     with pytest.raises(ValidationError):
         TemplateDocument.model_validate({

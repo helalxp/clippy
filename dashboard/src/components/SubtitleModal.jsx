@@ -114,7 +114,7 @@ const swatchClass = (selected) =>
         ? 'ring-2 ring-[color:var(--color-accent)] ring-offset-2 ring-offset-[color:var(--color-paper-2)]'
         : 'ring-1 ring-[color:var(--color-rule-2)] hover:ring-[color:var(--color-accent)]'}`;
 
-export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll, onRemove, isProcessing, videoUrl, jobId, clipIndex, existingHook, bulkCount = 0, bulkProgress }) {
+export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll, onRemove, isProcessing, videoUrl, jobId, clipIndex, existingHook, initialCaptionStyle, templateCaptionFont, bulkCount = 0, bulkProgress }) {
     // Opens on the look the clip already has (the Default preset), so
     // "apply" without touching anything changes nothing.
     const [position, setPosition] = useState('bottom');
@@ -137,7 +137,55 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     const [reveal, setReveal] = useState(false);
     const [shadow, setShadow] = useState(0);
     const [oneWord, setOneWord] = useState(false);
+    const [maxCharsOverride, setMaxCharsOverride] = useState(null);
+    const [marginV, setMarginV] = useState(null);
     const [activePreset, setActivePreset] = useState('default');
+
+    useEffect(() => {
+        if (!isOpen || !initialCaptionStyle) return;
+        const s = initialCaptionStyle;
+        setPosition(s.position ?? 'bottom');
+        setFontSize(s.font_size ?? 44);
+        setFontName(s.font_name ?? 'Anton');
+        setFontColor(s.font_color ?? '#FFFFFF');
+        setHighlightColor(s.highlight_color ?? '#FFE500');
+        setBorderColor(s.border_color ?? '#000000');
+        setBorderWidth(s.border_width ?? 4);
+        setBgColor(s.bg_color ?? '#000000');
+        setBgOpacity(s.bg_opacity ?? 0);
+        setStyle(s.style ?? 'karaoke');
+        setEffect(s.effect ?? 'none');
+        setBaseOpacity(s.base_opacity ?? 1);
+        setUppercase(s.uppercase ?? false);
+        setReveal(s.reveal ?? false);
+        setShadow(s.shadow ?? 0);
+        setOneWord(s.max_chars === 1);
+        setMaxCharsOverride(s.max_chars ?? null);
+        setMarginV(s.margin_v ?? null);
+        setAnimationState(EFFECT_TO_ANIMATION[s.effect] || 'none');
+        setActivePreset('custom');
+    }, [isOpen, initialCaptionStyle]);
+
+    useEffect(() => {
+        if (!isOpen || !jobId || clipIndex === undefined || !templateCaptionFont?.font_asset_id
+            || typeof FontFace === 'undefined') return undefined;
+        let cancelled = false;
+        let face = null;
+        apiFetch(`/api/clip/${encodeURIComponent(jobId)}/${clipIndex}/template-font`)
+            .then((response) => {
+                if (!response.ok) throw new Error('Template font unavailable');
+                return response.arrayBuffer();
+            })
+            .then((bytes) => new FontFace(templateCaptionFont.font_family, bytes).load())
+            .then((loaded) => {
+                if (!cancelled) {
+                    face = loaded;
+                    document.fonts.add(face);
+                }
+            })
+            .catch((error) => console.warn('Could not load template font for caption preview:', error));
+        return () => { cancelled = true; if (face) document.fonts.delete(face); };
+    }, [isOpen, jobId, clipIndex, templateCaptionFont?.font_asset_id, templateCaptionFont?.font_family]);
 
     const setAnimation = (value) => {
         setAnimationState(value);
@@ -158,11 +206,13 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
         setReveal(!!p.reveal);
         setShadow(p.shadow || 0);
         setOneWord(!!p.oneWord);
+        setMaxCharsOverride(null);
+        setMarginV(null);
         if (p.fontSize) setFontSize(p.fontSize);
         setAnimationState(p.style === 'karaoke' ? (EFFECT_TO_ANIMATION[p.effect] || 'none') : 'none');
     };
 
-    const maxChars = lineBudget(fontName, fontSize, oneWord);
+    const maxChars = oneWord ? 1 : (maxCharsOverride ?? lineBudget(fontName, fontSize, false));
     // Same block duration as the auto captions (AUTO_CAPTION_STYLE).
     const maxDuration = 1.4;
 
@@ -224,6 +274,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
     const subtitleConfig = {
         captions,
         position,
+        marginRatio: marginV == null ? undefined : marginV / 288,
         maxChars,
         maxDurationMs: maxDuration * 1000,
         style: {
@@ -444,6 +495,9 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                                 onChange={(e) => setFontName(e.target.value)}
                                 className="input-field"
                             >
+                                {!FONT_OPTIONS.some((font) => font.value === fontName) && (
+                                    <option value={fontName}>{fontName} (template)</option>
+                                )}
                                 {FONT_OPTIONS.map((f) => (
                                     <option key={f.value} value={f.value} style={{ fontFamily: f.value }}>{f.label}</option>
                                 ))}
@@ -558,7 +612,7 @@ export default function SubtitleModal({ isOpen, onClose, onGenerate, onApplyAll,
                                 position, fontSize, fontName, fontColor, borderColor, borderWidth, bgColor, bgOpacity,
                                 // Karaoke burn (server-side ASS render)
                                 style, effect, baseOpacity, uppercase, highlightColor,
-                                reveal: !oneWord && reveal, shadow, maxChars, maxDuration,
+                                reveal: !oneWord && reveal, shadow, maxChars, maxDuration, marginV,
                                 // Remotion data
                                 remotion: useRemotionPreview ? subtitleConfig : null,
                                 captions: textEdited ? captions : null,

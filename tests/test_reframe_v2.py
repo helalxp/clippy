@@ -11,6 +11,60 @@ from reframe_v2 import (
 VERTICAL = 9 / 16
 
 
+def test_reference_camera_layout_adapts_only_scenes_with_a_detected_inset(monkeypatch):
+    import reframe_v2
+    monkeypatch.setattr(reframe_v2.camera_inset, "detect", lambda path: (1500, 800, 300, 200))
+    monkeypatch.setattr(reframe_v2.camera_inset, "present_in_scene",
+                        lambda path, box, start, end: start == 0)
+    monkeypatch.setattr(reframe_v2.camera_inset, "confirm_webcam", lambda *args: True)
+    strategies = ["GENERAL", "TRACK"]
+    insets = reframe_v2.reference_inset_scenes("clip.mp4", [(0, 50), (50, 100)], strategies)
+    assert strategies == ["INSET", "TRACK"]
+    assert insets == {0: (1500, 800, 300, 200)}
+
+
+def test_reference_camera_layout_keeps_gameplay_only_scenes(monkeypatch):
+    import reframe_v2
+    monkeypatch.setattr(reframe_v2.camera_inset, "detect", lambda path: None)
+    strategies = ["GENERAL"]
+    assert reframe_v2.reference_inset_scenes("clip.mp4", [(0, 50)], strategies) == {}
+    assert strategies == ["GENERAL"]
+
+
+def test_game_character_is_not_promoted_to_a_webcam(monkeypatch):
+    import reframe_v2
+    monkeypatch.setattr(reframe_v2.camera_inset, "detect", lambda path: (1500, 800, 300, 200))
+    monkeypatch.setattr(reframe_v2.camera_inset, "confirm_webcam", lambda *args: False)
+    strategies = ["GENERAL"]
+    assert reframe_v2.reference_inset_scenes("clip.mp4", [(0, 50)], strategies) == {}
+    assert strategies == ["GENERAL"]
+
+
+def test_reference_solid_background_is_used_for_general_layout():
+    graph = general_filtergraph(1080, 1920, template_background={"mode": "solid", "color": "#123456"})
+    assert "drawbox=color=0x123456" in graph
+    assert "boxblur" not in graph
+
+
+def test_reference_solid_background_appears_in_rendered_video(tmp_path):
+    import shutil
+    import subprocess
+    import pytest
+    if not shutil.which('ffmpeg'):
+        pytest.skip('FFmpeg is required')
+    source = tmp_path / 'landscape.mp4'
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+                    'color=black:s=320x180:r=24:d=1', '-c:v', 'libx264',
+                    '-pix_fmt', 'yuv420p', str(source)], check=True)
+    graph = general_filtergraph(180, 320, orig_w=320, orig_h=180,
+                                template_background={'mode': 'solid', 'color': '#FF0000'})
+    frame = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(source), '-filter_complex', graph,
+                            '-map', '[v]', '-frames:v', '1', '-pix_fmt', 'rgb24',
+                            '-f', 'rawvideo', '-'], capture_output=True, check=True).stdout
+    red, green, blue = frame[:3]
+    assert red > 200 and green < 30 and blue < 30
+
+
 def test_sendcmd_lines_dedupe_to_change_points():
     xs = [100, 100, 100, 104, 104, 110]
     lines = dedupe_sendcmd_lines(xs, fps=30.0)

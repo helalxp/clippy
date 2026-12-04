@@ -19,8 +19,10 @@ which corner they are nearest, and grow a box from that corner until it covers
 them with margin.
 """
 import os
+import json
+import math
 
-from ffmpeg_utils import blurred_backdrop
+from ffmpeg_utils import template_backdrop
 
 CORNER_MARGIN = 0.20   # a subject this far from an edge (as a fraction of the
                        # frame) still counts as anchored to it
@@ -59,6 +61,78 @@ MAX_INSET_HEIGHT = 0.38
 # Measured on the two false positives this rule was written for: a real inset
 # moved 3-11px across samples, a presenter 316px.
 MAX_CENTRE_SPREAD = 0.05
+
+
+def parse_webcam_confirmation(payload):
+    """Return a decision only for a high-confidence, valid model answer."""
+    try:
+        data = json.loads(payload)
+        confidence = data['confidence']
+        if (isinstance(confidence, bool) or not isinstance(confidence, (int, float))
+                or not math.isfinite(confidence) or not 0.8 <= confidence <= 1):
+            return None
+        verdict = data['webcam']
+        return True if verdict == 'yes' else False if verdict == 'no' else None
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def confirm_webcam(video_path, box):
+    """Check that a detected corner inset is a live camera, not game artwork.
+
+    A missing model, unreadable frames, or uncertain response leaves the source
+    layout unchanged. Only the configured generation model is used.
+    """
+    api_key = os.environ.get('GEMINI_API_KEY')
+    if not api_key:
+        return None
+    try:
+        import cv2
+        from google import genai
+        from google.genai import types
+        import gemini_worker
+
+        cap = cv2.VideoCapture(video_path)
+        try:
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            if total <= 0:
+                return None
+            x, y, width, height = (int(v) for v in box)
+            parts = []
+            for fraction in (0.2, 0.5, 0.8):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, min(total - 1, int(total * fraction)))
+                ok, frame = cap.read()
+                if not ok:
+                    continue
+                crop = frame[max(0, y):max(0, y + height), max(0, x):max(0, x + width)]
+                if crop.size == 0:
+                    continue
+                for image in (frame, crop):
+                    scale = min(1.0, 768 / max(image.shape[:2]))
+                    if scale < 1:
+                        image = cv2.resize(image, None, fx=scale, fy=scale)
+                    encoded, payload = cv2.imencode('.jpg', image)
+                    if encoded:
+                        parts.append(types.Part.from_bytes(data=payload.tobytes(), mime_type='image/jpeg'))
+        finally:
+            cap.release()
+        if len(parts) < 4:
+            return None
+        prompt = ('Each pair shows a full video frame followed by the proposed corner inset. '
+                  'Is that inset a live camera image of a real presenter or streamer composited '
+                  'over the footage? A game character, avatar, photograph, logo or uncertain '
+                  'region is not a webcam. Reply only as JSON: '
+                  '{"webcam":"yes" or "no" or "uncertain","confidence":0.0 to 1.0}.')
+        client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=15000))
+        response = client.models.generate_content(
+            model=os.environ.get('GEMINI_MODEL') or 'gemini-3.1-flash-lite',
+            contents=parts + [prompt],
+            config=types.GenerateContentConfig(response_mime_type='application/json', temperature=0))
+        gemini_worker.raise_if_blocked(response)
+        return parse_webcam_confirmation(response.text)
+    except Exception as error:
+        print(f"   ⚠️ Webcam confirmation unavailable ({type(error).__name__}); keeping the source layout.")
+        return None
 
 
 def nearest_corner(box, frame_w, frame_h):
@@ -358,7 +432,8 @@ def present_in_scene(video_path, box, start_f, end_f, samples=3):
 MAX_CAMERA_RATIO = 0.40
 
 
-def inset_filtergraph(orig_w, orig_h, out_w, out_h, box, camera_ratio=None):
+def inset_filtergraph(orig_w, orig_h, out_w, out_h, box, camera_ratio=None, camera_on_top=False,
+                      template_background=None):
     """Screen on top at full width, the webcam inset below.
 
     The screen keeps its whole width, which is the point: a game HUD or a
@@ -374,15 +449,22 @@ def inset_filtergraph(orig_w, orig_h, out_w, out_h, box, camera_ratio=None):
     box_h = max(2, box[3])
 
     if camera_ratio is not None:
-        cam_h = int(out_h * camera_ratio)
+        cam_h = int(out_h * min(0.75, max(0.1, camera_ratio)))
     else:
         cam_h = int(round(out_w * box_h / float(box_w)))
-    cam_h = min(cam_h, int(out_h * MAX_CAMERA_RATIO))
+        cam_h = min(cam_h, int(out_h * MAX_CAMERA_RATIO))
     cam_h -= cam_h % 2
 
     screen_h = int(round(out_w * orig_h / float(orig_w)))
     screen_h -= screen_h % 2
-    screen_h = max(2, min(screen_h, out_h - cam_h - 2))
+    available_h = max(2, out_h - cam_h - 2)
+    if screen_h > available_h:
+        screen_h = available_h - available_h % 2
+        screen_w = int(screen_h * orig_w / float(orig_h))
+        screen_w -= screen_w % 2
+        screen_w = max(2, min(screen_w, out_w))
+    else:
+        screen_w = out_w
 
     # Widen (or heighten) the crop to the band's aspect so the scale below is
     # uniform. Clamped to the frame, so an inset hard against an edge simply
@@ -407,15 +489,19 @@ def inset_filtergraph(orig_w, orig_h, out_w, out_h, box, camera_ratio=None):
 
     filler_h = out_h - screen_h - cam_h
 
+    if camera_on_top:
+        layout = (f"[bg][cam]overlay=x=0:y={filler_h // 2}[withcamera];"
+                  f"[withcamera][screen]overlay=x={(out_w - screen_w) // 2}:y={filler_h // 2 + cam_h},setsar=1[v]")
+    else:
+        layout = (f"[bg][screen]overlay=x={(out_w - screen_w) // 2}:y={filler_h // 2}[withscreen];"
+                  f"[withscreen][cam]overlay=x=0:y={filler_h // 2 + screen_h},setsar=1[v]")
     return (
         f"[0:v]split=3[bga][sa][ca];"
         # Blurred backdrop so the leftover strip is not a black bar. Scaled by
         # HEIGHT: scaling a 16:9 source to 1080 wide gives 608 tall, and there
         # is no 1920-tall crop to take out of that.
-        f"[bga]{blurred_backdrop(out_w, out_h, 14)}[bg];"
-        f"[sa]scale={out_w}:{screen_h}[screen];"
+        f"[bga]{template_backdrop(out_w, out_h, 14, template_background)}[bg];"
+        f"[sa]scale={screen_w}:{screen_h}[screen];"
         f"[ca]crop=w={w}:h={h}:x={x}:y={y},scale={out_w}:{cam_h}[cam];"
-        f"[bg][screen]overlay=x=0:y={filler_h // 2}[withscreen];"
-        f"[withscreen][cam]overlay=x=0:y={filler_h // 2 + screen_h},"
-        f"setsar=1[v]"
+        f"{layout}"
     )

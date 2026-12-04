@@ -7,6 +7,7 @@ from pathlib import Path
 from ffmpeg_utils import escape_filter_value
 
 from ..models import CanvasRecipe, HookRecipe
+from .font_lookup import windows_font
 
 
 def _number(value: float) -> str:
@@ -45,6 +46,8 @@ def write_hook_text(
     text_value = escape_filter_value(str(path.resolve()))
 
     parts = ["drawtext", f"textfile='{text_value}'", "expansion=none"]
+    if font_path is None:
+        font_path, _ = windows_font(hook.font_family)
     if font_path is not None:
         font = Path(font_path).expanduser().resolve(strict=True)
         if not font.is_file():

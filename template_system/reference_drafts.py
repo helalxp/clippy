@@ -96,7 +96,8 @@ def _make_claim_candidates(report: ReferenceStyleReport, review: ReviewDocument)
     by_key = _review_map(review)
     candidates: dict[str, list[dict[str, Any]]] = {}
 
-    def add(path: str, value: Any, finding: Any, review_item: Any, rationale: str, *, inferred=False):
+    def add(path: str, value: Any, finding: Any, review_item: Any, rationale: str, *, inferred=False,
+            estimated=False):
         if value is None or not finding.evidence:
             return
         evidence = [
@@ -106,8 +107,8 @@ def _make_claim_candidates(report: ReferenceStyleReport, review: ReviewDocument)
         candidates.setdefault(path, []).append({
             "value": value,
             "confidence": finding.confidence,
-            "source": "human_correction" if review_item.correction else ("inference" if inferred else "visual_observation"),
-            "status": "corrected" if review_item.correction else "accepted",
+            "source": "inference" if estimated else ("human_correction" if review_item.correction else ("inference" if inferred else "visual_observation")),
+            "status": "accepted" if estimated else ("corrected" if review_item.correction else "accepted"),
             "evidence": evidence,
             "rationale": (rationale or "Accepted visual observation from the reference video")[:500],
             "reviewed_at": review_item.reviewed_at,
@@ -174,13 +175,9 @@ def _make_claim_candidates(report: ReferenceStyleReport, review: ReviewDocument)
 
         group = "hook" if is_hook else "captions"
         if is_hook:
-            if not item.visible_text or len(item.visible_text) > 240:
-                candidates.setdefault("_limitations", []).append({
-                    "value": f"Accepted hook finding {item.id} had missing or overlong text; it was not enabled in the recipe."
-                })
-                continue
             add("hook.enabled", True, item, review_item, "An accepted text region identifies this hook treatment")
-            add("hook.text", item.visible_text, item, review_item, "Visible hook text from the accepted finding")
+            add("hook.text_source", "generated", item, review_item,
+                "Use a hook generated from the new clip rather than reference text", estimated=True)
             entrance = {
                 "none": "none", "fade": "fade", "slide": "slide_up", "pop": "pop",
             }.get(item.animation)
@@ -228,8 +225,11 @@ def _make_claim_candidates(report: ReferenceStyleReport, review: ReviewDocument)
         if confirmed_font:
             add(f"{group}.font_family", confirmed_font, item, review_item, "Font family explicitly confirmed by the user")
         elif typography.font_candidates:
+            candidate = max(typography.font_candidates, key=lambda font: _CONFIDENCE_RANK.get(font.confidence, 0))
+            add(f"{group}.font_family", candidate.family, item, review_item,
+                "Best estimated font candidate from the accepted visual finding", estimated=True)
             candidates.setdefault("_limitations", []).append({
-                "value": f"Finding {item.id} has visual font candidates but no human-confirmed font; no font family was applied."
+                "value": f"Finding {item.id} uses estimated font '{candidate.family}'; the exact reference font is not confirmed."
             })
 
         if item.box:
@@ -255,8 +255,25 @@ def _make_claim_candidates(report: ReferenceStyleReport, review: ReviewDocument)
 
 def _compile_interpretation(report: ReferenceStyleReport, review: ReviewDocument) -> tuple[TemplateInterpretation, list[str]]:
     candidates = _make_claim_candidates(report, review)
-    limitations = list(report.limitations)
+    limitations = [
+        "The draft recipe includes only supported, accepted findings. "
+        "Other reference details remain in the saved report and may not be represented in the recipe."
+    ]
     limitations.extend(item["value"] for item in candidates.pop("_limitations", []))
+    for target_type, label in (
+        ("graphic_overlays", "Graphic overlays"),
+        ("effects", "Effects"),
+        ("transitions", "Transitions"),
+        ("scenes", "Scene descriptions"),
+    ):
+        if any(item.target_type == target_type and item.decision == "accepted" for item in review.items):
+            limitations.append(f"{label} are saved in the report but are not converted into the draft recipe.")
+    for index, item in enumerate(report.compositions):
+        if _accepted_finding(_review_map(review), "compositions", index, item) and not (
+            item.kind == "single_subject" and len(item.subject_regions) == 1
+        ):
+            limitations.append("The accepted multi-region or unknown composition is not converted into a layout recipe.")
+    limitations.extend(report.limitations)
     claims: list[InterpretationClaim] = []
 
     for path, values in candidates.items():
@@ -308,7 +325,9 @@ def _compile_interpretation(report: ReferenceStyleReport, review: ReviewDocument
         limitations.append("A solid background had conflicting or unavailable color evidence; the background mode was left unchanged.")
 
     # A hook is only a valid recipe when one unambiguous, readable text value survives.
-    if any(item.property_path == "hook.enabled" and item.value is True for item in claims) and not any(item.property_path == "hook.text" for item in claims):
+    if (any(item.property_path == "hook.enabled" and item.value is True for item in claims)
+            and not any(item.property_path == "hook.text" for item in claims)
+            and not any(item.property_path == "hook.text_source" and item.value == "generated" for item in claims)):
         claims = [item for item in claims if not item.property_path.startswith("hook.")]
         limitations.append("Accepted hook findings did not produce one unambiguous readable text value; no hook settings were applied.")
 

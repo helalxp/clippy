@@ -142,6 +142,9 @@ def _capability_for_recipe(
     registered: FeatureCapability,
 ) -> FeatureCapability:
     """Refine broad feature support when a specific recipe combination conflicts."""
+    if feature == "hook" and recipe.hook.text_source == "generated" and not recipe.hook.text:
+        return FeatureCapability("hook", "approximate",
+                                 "Hook styling requires text generated from the selected clip.")
     if backend != "python_ffmpeg":
         return registered
     if feature == "framing":
