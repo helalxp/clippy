@@ -111,6 +111,19 @@ $ImportCheck = "import torch, torchvision, fastapi, uvicorn, faster_whisper, sce
 & $StagedPython -c $ImportCheck
 if ($LASTEXITCODE -ne 0) { throw "Packaged Python failed dependency import or PyAV compatibility validation." }
 
+# Exercise the FaceDetection API and model that the clip pipeline initializes.
+$FaceDetectionCheck = @"
+import mediapipe as mp
+import numpy as np
+
+with mp.solutions.face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5) as detector:
+    result = detector.process(np.zeros((128, 128, 3), dtype=np.uint8))
+    assert not result.detections, "Unexpected face in a blank frame"
+print("MediaPipe face detection graph OK")
+"@
+& $StagedPython -c $FaceDetectionCheck
+if ($LASTEXITCODE -ne 0) { throw "Packaged Python failed the MediaPipe face detection smoke test." }
+
 # Exercise the exact faster-whisper audio decoder call that previously failed
 # when pip resolved PyAV 19. This catches API drift before the runtime ships.
 $WhisperDecodeCheck = @'
@@ -191,6 +204,8 @@ Expand-Archive -LiteralPath $ValidationArchive -DestinationPath $ArchiveTestRoot
 $ArchiveTestPython = Join-Path $ArchiveTestRoot "python.exe"
 & $ArchiveTestPython -c $ImportCheck
 if ($LASTEXITCODE -ne 0) { throw "Reconstructed runtime archive failed dependency import or PyAV compatibility validation." }
+& $ArchiveTestPython -c $FaceDetectionCheck
+if ($LASTEXITCODE -ne 0) { throw "Reconstructed runtime archive failed the MediaPipe face detection smoke test." }
 & $ArchiveTestPython -c $WhisperDecodeCheck
 if ($LASTEXITCODE -ne 0) { throw "Reconstructed runtime archive failed the faster-whisper/PyAV audio decoder smoke test." }
 Remove-Item -LiteralPath $ValidationArchive -Force
