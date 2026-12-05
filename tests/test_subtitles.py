@@ -133,6 +133,32 @@ class TestGenerateAss:
         assert generate_ass(self._transcript(words), 0, 10, str(out), **kw) is True
         return out.read_text(encoding="utf-8-sig")
 
+    def test_arabic_karaoke_uses_libass_whole_line_bidi_layout(self, tmp_path):
+        from subtitles import generate_ass
+
+        out = tmp_path / "arabic-whole-line.ass"
+        words = [
+            _w(" انا", 0.0, 0.4),
+            _w(" بآمنب", 0.4, 0.8),
+        ]
+        assert generate_ass(
+            self._transcript(words), 0, 1.0, str(out), effect="highlight"
+        ) is True
+
+        styles = {
+            line.split(",", 1)[0]: line.rsplit(",", 1)[-1]
+            for line in out.read_text(encoding="utf-8-sig").splitlines()
+            if line.startswith("Style:")
+        }
+        assert styles["Style: Default"] == "-1"
+        assert styles["Style: Active"] == "-1"
+
+    def test_latin_karaoke_keeps_standard_ass_encoding(self, tmp_path):
+        content = self._render(tmp_path, effect="highlight")
+        style_lines = [line for line in content.splitlines() if line.startswith("Style:")]
+        assert style_lines
+        assert all(line.rsplit(",", 1)[-1] == "1" for line in style_lines)
+
     def test_highlight_puts_active_word_on_a_box(self, tmp_path):
         content = self._render(tmp_path, effect="highlight", highlight_color="#7C3AED")
         active = [l for l in content.splitlines() if l.startswith("Style: Active,")]

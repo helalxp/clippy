@@ -249,6 +249,51 @@ Write-Output "ConvertFromJsonModule=$($jsonCommand.Source)"
     $env:CLIPPY_SETTINGS_PATH = Join-Path $root 'settings.json'
     & $pythonExe -c "import sys,pathlib,app,torch,fastapi,faster_whisper,importlib.util; from yt_dlp_plugins.extractor.getpot_bgutil_http import BgUtilHTTPPTP; import yt_dlp_plugins.extractor.getpot_bgutil; import yt_dlp_plugins.extractor.getpot_bgutil_http; assert importlib.util.find_spec('yt_dlp_plugins.extractor.getpot_bgutil_script') is None; assert not BgUtilHTTPPTP(None,None,{}).is_available(); assert BgUtilHTTPPTP(None,None,{'base_url':['http://127.0.0.1:4416']}).is_available(); assert pathlib.Path(app.__file__).resolve() == (pathlib.Path(sys.argv[1])/'app.py').resolve(); assert torch.version.cuda is None; print('Packaged backend, CPU runtime, and explicitly enabled HTTP-only bgutil plugin OK:', torch.__version__)" $appDirectory
     if ($LASTEXITCODE -ne 0) { throw "Managed Python backend import smoke test failed." }
+
+    # Exercise the managed FFmpeg/libass path with the same inline per-word
+    # styling used by karaoke captions. The generated ASS must opt into
+    # whole-line bidi layout for both the default and active-word styles.
+    $arabicSmokeScript = Join-Path $smokeRoot "verify-arabic-ass-rtl.py"
+    @'
+import pathlib
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[2])
+from subtitles import generate_ass, subtitles_filter
+
+root = pathlib.Path(sys.argv[3])
+ffmpeg = sys.argv[1]
+ass_path = root / "arabic-karaoke.ass"
+transcript = {"segments": [{"words": [
+    {"word": " انا", "start": 0.0, "end": 0.45},
+    {"word": " بآمنب", "start": 0.45, "end": 0.95},
+]}]}
+if not generate_ass(transcript, 0, 1.0, str(ass_path), effect="highlight"):
+    raise SystemExit("Arabic ASS generation returned no events.")
+
+styles = {
+    line.split(",", 1)[0]: line.rsplit(",", 1)[-1]
+    for line in ass_path.read_text(encoding="utf-8-sig").splitlines()
+    if line.startswith("Style:")
+}
+if styles.get("Style: Default") != "-1" or styles.get("Style: Active") != "-1":
+    raise SystemExit(f"Arabic ASS styles did not enable whole-line bidi layout: {styles}")
+
+frame_path = root / "arabic-karaoke-frame.png"
+filter_graph = subtitles_filter(str(ass_path))
+command = [
+    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+    "-f", "lavfi", "-i", "color=c=black:s=360x640:r=25:d=1",
+    "-vf", filter_graph, "-frames:v", "1", str(frame_path),
+]
+subprocess.run(command, check=True, capture_output=True)
+if not frame_path.is_file() or frame_path.stat().st_size == 0:
+    raise SystemExit("Managed FFmpeg did not render the Arabic karaoke sample.")
+print("Managed FFmpeg/libass Arabic whole-line bidi smoke test passed.")
+'@ | Set-Content -LiteralPath $arabicSmokeScript -Encoding UTF8
+    & $pythonExe $arabicSmokeScript $ffmpegExe $appDirectory $smokeRoot
+    if ($LASTEXITCODE -ne 0) { throw "Managed Arabic karaoke rendering smoke test failed." }
     if (-not (Test-Path -LiteralPath (Join-Path $dataRoot 'output') -PathType Container)) {
         throw "The relocated output directory was not created under the configured data root."
     }
