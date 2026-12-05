@@ -9,11 +9,12 @@ bgutil-ytdlp-pot-provider==1.3.2
 # faster-whisper 1.2.1 still passes metadata_errors to av.open(); PyAV 19 removed it.
 av==18.1.0
 faster-whisper==1.2.1
-# MediaPipe's legacy face detector needs NumPy 1.x; py3langid 0.3.0 requires 2.x on Python 3.12.
-py3langid==0.2.2
+py3langid==0.3.0
 google-genai==1.75.0
 python-dotenv==1.2.2
-mediapipe==0.10.21
+# Preserve the RC-tested Windows wheel when the PyPI index does not list this version.
+mediapipe @ https://files.pythonhosted.org/packages/f0/26/d228fe6e9f2060dde7f7db738968bcd603e9340f064351655b5b2652a664/mediapipe-0.10.14-cp312-cp312-win_amd64.whl#sha256=ebb8350e860c8e00b7c84d71e15090fc3ac4cc9d4249892f85fb35011590e372 ; sys_platform == "win32" and platform_machine == "AMD64" and python_version == "3.12"
+mediapipe==0.10.14 ; sys_platform != "win32" or platform_machine != "AMD64" or python_version != "3.12"
 boto3==1.43.4
 
 fastapi==0.136.1
