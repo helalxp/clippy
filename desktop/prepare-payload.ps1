@@ -202,7 +202,7 @@ foreach ($relativePath in $requiredRuntimeFiles) {
     }
 }
 
-$directories = @("assets", "fonts", "render-service", "remotion", "bin", "community_highlights")
+$directories = @("assets", "fonts", "render-service", "remotion", "bin", "community_highlights", "template_system")
 foreach ($name in $directories) {
     $source = Join-Path $repoRoot $name
     if (Test-Path $source) {
@@ -226,6 +226,10 @@ $requiredPayloadFiles = @(
     "community_highlights\api.py",
     "community_highlights\diagnostics.py",
     "community_highlights\state_store.py",
+    "template_system\__init__.py",
+    "template_system\jobs.py",
+    "template_system\reference_report.py",
+    "template_system\providers\reference_video.py",
     "community-highlights-oauth.json",
     "local_library.py",
     "guarded_static.py",
