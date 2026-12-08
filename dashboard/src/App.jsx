@@ -184,6 +184,8 @@ function App() {
   const [queueInfo, setQueueInfo] = useState(null);
   // Why the last job could not start or failed, in plain words (or '').
   const [jobError, setJobError] = useState('');
+  const [geminiRetryJob, setGeminiRetryJob] = useState(null);
+  const [retryingGemini, setRetryingGemini] = useState(false);
   // Durable R2 URLs (per clip index) for the current job — used as a fallback when
   // the ephemeral local /videos/ files have been cleaned up (e.g. after a reload).
   const [durableClips, setDurableClips] = useState({});
@@ -620,6 +622,13 @@ function App() {
         if (session.activeTab) setActiveTab(session.activeTab);
         // If was processing, resume polling; if complete/error, just show results
         setStatus(session.status === 'processing' ? 'processing' : session.status);
+        if (session.status === 'error') {
+          pollJob(session.jobId).then((data) => {
+            if (data.status === 'failed' && data.can_retry_gemini) {
+              setGeminiRetryJob(session.jobId);
+            }
+          }).catch(() => { /* no resumable job in this app session */ });
+        }
         setSessionRecovered(true);
         setTimeout(() => setSessionRecovered(false), 5000);
       }
@@ -741,6 +750,7 @@ function App() {
             clearInterval(interval);
             refreshMe();
           } else if (data.status === 'failed') {
+            setGeminiRetryJob(data.can_retry_gemini ? jobId : null);
             setStatus('error');
             const errorMsg = data.error || (data.logs && data.logs.length > 0 ? data.logs[data.logs.length - 1] : "Process failed");
             setJobError(readableError(errorMsg));
@@ -762,6 +772,21 @@ function App() {
     return () => clearInterval(interval);
   }, [status, jobId, refreshMe]);
 
+
+  const retryGemini = async () => {
+    if (!jobId || geminiRetryJob !== jobId || retryingGemini) return;
+    setRetryingGemini(true);
+    try {
+      await apiJson('/api/jobs/' + encodeURIComponent(jobId) + '/retry-gemini', { method: 'POST' });
+      setGeminiRetryJob(null);
+      setJobError('');
+      setStatus('processing');
+    } catch (error) {
+      setJobError(error.detail || readableError(error.message));
+    } finally {
+      setRetryingGemini(false);
+    }
+  };
 
   // Upload-Post is needed for publishing, not local clip generation.
   const keysMissing = requiresGenerationKey({ billingEnabled, geminiKey: apiKey, localLlm });
@@ -887,6 +912,7 @@ function App() {
     }
     // Past every gate, so this request is really running: nothing left to resume.
     clearPendingJob();
+    setGeminiRetryJob(null);
     setStatus('processing');
     setJobError('');
     setLogs(["Starting process..."]);
@@ -1981,7 +2007,13 @@ function App() {
                       </div>
                     ) : status === 'error' ? (
                       <div className="h-full min-h-[120px] flex flex-col items-center justify-center text-danger space-y-2">
-                        <p>Generation failed.</p>
+                        <p>{jobError || 'Generation failed.'}</p>
+                        {jobId && geminiRetryJob === jobId && (
+                          <button type="button" disabled={retryingGemini} onClick={retryGemini}
+                            className="rounded border border-current px-3 py-2 text-sm disabled:opacity-60">
+                            {retryingGemini ? 'Retrying…' : 'Retry Gemini'}
+                          </button>
+                        )}
                       </div>
                     ) : null
                   )}

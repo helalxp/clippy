@@ -449,6 +449,18 @@ def upload_media(client, path, mime_type=None):
         )
 
 
+class TemporaryGenerationError(RuntimeError):
+    """A Gemini clip-selection request can be retried without changing input."""
+
+
+def is_retryable_generation_error(error):
+    import httpx
+
+    return (getattr(error, "code", None) in (408, 429, 500, 502, 503, 504)
+            or isinstance(error, (TimeoutError, httpx.TimeoutException,
+                                  httpx.NetworkError, httpx.RemoteProtocolError)))
+
+
 class GeminiBlockedError(ValueError):
     """The API refused the request for content-policy reasons.
 

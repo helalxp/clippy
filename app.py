@@ -9,6 +9,7 @@ _DESKTOP_MODE = (
 if _DESKTOP_MODE:
     os.environ["BILLING_ENABLED"] = "0"
 import logging
+import generation_retry
 import llm_backend
 import re
 import sys
@@ -2055,6 +2056,7 @@ def is_transient_failure(logs) -> bool:
 def _should_auto_retry(job) -> bool:
     return bool(job and job.get('status') == 'failed' and not _draining
                 and int(job.get('auto_retries') or 0) < AUTO_RETRY_LIMIT
+                and not job.get('gemini_retryable')
                 and job.get('cmd') and is_transient_failure(job.get('logs')))
 
 
@@ -2641,6 +2643,7 @@ async def run_job(job_id, job_data):
     """Executes the subprocess for a specific job."""
 
     cmd = job_data['cmd']
+    job_data.pop('gemini_retryable', None)
     env = job_data['env']
     output_dir = job_data['output_dir']
     
@@ -2802,6 +2805,8 @@ async def run_job(job_id, job_data):
                 jobs[job_id]['status'] = 'completed'
         else:
             jobs[job_id]['status'] = 'failed'
+            if _DESKTOP_MODE and returncode == generation_retry.EXIT_CODE:
+                jobs[job_id]['gemini_retryable'] = True
             jobs[job_id]['logs'].append(_scrub_secrets(f"Process failed with exit code {returncode}"))
             
     except Exception as e:
@@ -4676,6 +4681,36 @@ def _presented_status(job_id, job):
     return job['status']
 
 
+def _can_retry_gemini(job):
+    return bool(
+        _DESKTOP_MODE and not BILLING_ENABLED and not _draining
+        and job.get("status") == "failed" and job.get("gemini_retryable")
+        and job.get("cmd") and job.get("output_dir")
+        and not job.get("community_candidate_id")
+        and generation_retry.load(job["output_dir"], job.get("source_path"))
+    )
+
+
+@app.post("/api/jobs/{job_id}/retry-gemini")
+async def retry_generation_gemini(job_id: str, request: Request):
+    job = jobs.get(job_id)
+    if not _DESKTOP_MODE or BILLING_ENABLED or job is None:
+        raise HTTPException(404, "Job not found")
+    await _assert_job_owner(request, job)
+    if jobs.get(job_id) is not job or job_id in _running_jobs or not _can_retry_gemini(job):
+        raise HTTPException(409, "This job cannot retry Gemini right now.")
+    # Use the same job, source, template snapshot, and in-memory credentials.
+    # No await between checking eligibility and claiming the queue slot.
+    if "--retry-gemini" not in job["cmd"]:
+        job["cmd"] = [*job["cmd"], "--retry-gemini"]
+    job["status"] = "queued"
+    job["gemini_retryable"] = False
+    job["result"] = None
+    job["logs"].append("Retrying Gemini with the prepared video.")
+    _enqueue_job(job_id)
+    return {"job_id": job_id, "status": "queued"}
+
+
 @app.get("/api/status/{job_id}")
 async def get_status(job_id: str, request: Request):
     job = jobs.get(job_id)
@@ -4688,6 +4723,8 @@ async def get_status(job_id: str, request: Request):
     _logs_view = _visible_logs_timed(job['logs'])
     return {
         "status": _presented_status(job_id, job),
+        "can_retry_gemini": _can_retry_gemini(job),
+        "error": "Gemini is temporarily unavailable." if job.get("gemini_retryable") else None,
         "logs": _logs_view[0],
         # When each line arrived (epoch seconds, parallel to "logs"), or None.
         "log_times": _logs_view[1],
