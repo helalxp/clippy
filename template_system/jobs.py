@@ -234,7 +234,7 @@ class AnalysisJobStore:
     def evidence_path(self, job_id: str, asset_id: str) -> Path:
         if not re.fullmatch(r"reference_frame_[0-9]{3}", str(asset_id or "")):
             raise ValueError("invalid reference evidence asset id")
-        path = self._job_dir(job_id) / "evidence" / f"frame_{asset_id.rsplit('_', 1)[1]}_" 
+        path = self._job_dir(job_id) / "evidence" / f"frame_{asset_id.rsplit('_', 1)[1]}_"
         directory = path.parent
         if directory.is_symlink() or not directory.is_dir():
             raise FileNotFoundError(asset_id)

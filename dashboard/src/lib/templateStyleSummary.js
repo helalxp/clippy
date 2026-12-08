@@ -62,7 +62,7 @@ export function buildStyleSummary(visual, review = new Map(), preferredLayoutId 
   const position = positions.length ? Math.round((positions.length % 2 ? positions[mid] : (positions[mid-1]+positions[mid])/2)*100) : null;
   const color = (value) => ({'#FFFFFF':'White','#000000':'Black'})[value?.toUpperCase()] || value;
   const font = dominant?.find(c=>c.human_font_family)?.human_font_family;
-  const candidate = dominant?.find(c=>c.local_font_family)?.local_font_family || (dominant || []).flatMap(c => c.font_candidates || c.typography?.font_candidates || []).map(x=>x.family || x.font_family || x.name).find(Boolean);
+  const candidate = dominant?.map(c => c.local_font_family?.trim()).find(family => family && family.toLowerCase() !== 'unknown') || (dominant || []).flatMap(c => c.font_candidates || c.typography?.font_candidates || []).map(x=>x.family || x.font_family || x.name).find(Boolean);
   const accents = [...new Set((dominant || []).flatMap(({typography={}}) =>
     [typography.highlight_color, ...(typography.accent_colors || []), typography.fill_color]).filter(Boolean).map(v=>v.toUpperCase()))]
     .filter(v=>v!==t.fill_color?.toUpperCase()).map(color);

@@ -7,6 +7,8 @@ test('summary prefers local corroboration but preserves confirmed human font', (
     typography:{font_candidates:[{family:'Arial'}]}};
   let summary = buildStyleSummary({text_regions:[caption]}).captions;
   assert.equal(summary.font, 'Bebas Neue');
+  summary = buildStyleSummary({text_regions:[{...caption, local_font_family:' Unknown '}]}).captions;
+  assert.equal(summary.font, 'Arial');
   assert.equal(summary.fontConfirmed, false);
   summary = buildStyleSummary({text_regions:[{...caption, human_font_family:'Montserrat'}]}).captions;
   assert.equal(summary.font, 'Montserrat');
