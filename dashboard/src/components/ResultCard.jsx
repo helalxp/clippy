@@ -9,6 +9,7 @@ import Modal from './ui/Modal';
 import WatermarkModal, { watermarkNoticeDismissed } from './WatermarkModal';
 import { useAuth } from '../contexts/AuthContext';
 import { renderInBrowser } from '../lib/renderInBrowser';
+import { captionPreviewFile } from '../lib/captionPreview';
 
 const QUIET_BTN = 'group flex flex-col items-center justify-center gap-1 py-2.5 sm:py-2 px-1 rounded-input border border-rule hover:bg-paper3 text-[11px] lowercase text-ink2 whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed';
 
@@ -45,6 +46,7 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
     }, [clip.why]);
     const [showDescModal, setShowDescModal] = useState(false);
     const [showSubtitleModal, setShowSubtitleModal] = useState(false);
+    const [captionStyle, setCaptionStyle] = useState(clip.caption_style || null);
     const [showBackgroundModal, setShowBackgroundModal] = useState(false);
     const [backgroundMode, setBackgroundMode] = useState('blur');
     const [backgroundColor, setBackgroundColor] = useState('#111111');
@@ -305,6 +307,10 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
     // Browser (Remotion) renders compose over the ORIGINAL clip, so using them
     // here would silently drop those burns — chain via server FFmpeg instead.
     const hasServerBurns = /(^|_)(subtitled|hook|hooked)_/.test(serverVideoFile || '');
+    const captionBaseFile = captionPreviewFile(serverVideoFile, !!clip.template_application, !!activeLayers.hook);
+    const captionPreviewUrl = captionBaseFile
+        ? getApiUrl((clip.video_url || '').replace(/[^/]+$/, captionBaseFile))
+        : originalVideoUrl;
 
     // The hook currently burned into the server file (auto-hook or a manual
     // one). /api/hook REPLACES it; tracked locally so the modal stays honest
@@ -568,6 +574,7 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
                     shadow: options.shadow || 0,
                     max_chars: options.maxChars ?? null,
                     max_duration: options.maxDuration ?? null,
+                    margin_v: options.marginV ?? null,
                     input_filename: serverVideoFile,
                     // Edited caption text (clip-relative ms); null = server
                     // regenerates from the transcript as before.
@@ -578,6 +585,15 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
             if (!res.ok) throw new Error(await res.text());
             const data = await res.json();
             if (data.new_video_url) {
+                setCaptionStyle({
+                    position: options.position, font_size: options.fontSize, font_name: options.fontName,
+                    font_color: options.fontColor, border_color: options.borderColor,
+                    border_width: options.borderWidth, bg_color: options.bgColor, bg_opacity: options.bgOpacity,
+                    style: options.style, highlight_color: options.highlightColor, effect: options.effect,
+                    base_opacity: options.baseOpacity, uppercase: options.uppercase, reveal: options.reveal,
+                    shadow: options.shadow, max_chars: options.maxChars, max_duration: options.maxDuration,
+                    margin_v: options.marginV,
+                });
                 const serverUrl = getApiUrl(data.new_video_url);
                 setServerVideoFile(data.new_video_url.split('/').pop());
                 // Subtitles are burned into the server file now — drop the
@@ -861,6 +877,14 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
                     <h3 className="text-base font-medium text-ink leading-tight line-clamp-2 mb-2 break-words" title={clip.video_title_for_youtube_short}>
                         {clip.video_title_for_youtube_short || "Viral Clip Generated"}
                     </h3>
+                    {clip.template_application?.warnings?.length > 0 && (
+                        <details className="mb-2 text-xs text-muted">
+                            <summary className="cursor-pointer text-ink2">Template adjustments</summary>
+                            <ul className="list-disc pl-4 mt-1">
+                                {clip.template_application.warnings.map((warning, i) => <li key={i}>{warning}</li>)}
+                            </ul>
+                        </details>
+                    )}
                     {/* The score alone says how much, not why. One line from
                         the selection pass on what this moment has going for it. */}
                     {clip.why && (
@@ -1192,10 +1216,12 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
                 bulkCount={clipCount}
                 bulkProgress={bulkProgress}
                 isProcessing={isSubtitling || (bulkProgress?.running ?? false)}
-                videoUrl={originalVideoUrl}
+                videoUrl={captionPreviewUrl}
                 jobId={jobId}
                 clipIndex={index}
                 existingHook={activeLayers.hook}
+                initialCaptionStyle={captionStyle}
+                templateCaptionFont={clip.template_application?.resolved_recipe?.captions}
             />
 
             <HookModal

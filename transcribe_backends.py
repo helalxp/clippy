@@ -195,7 +195,8 @@ def _run_whisper_once(media_path, **params):
     # being dropped underneath it.
     with gate:
         cfg = get_whisper_config()
-        model, _device = _get_whisper_model(cfg)
+        model, device = _get_whisper_model(cfg)
+        print(f"[ASR] Whisper device: {device}", flush=True)
         segments, info = model.transcribe(media_path, **params)
         progress = _TranscribeProgress(getattr(info, "duration", 0))
         materialized = []
@@ -222,8 +223,11 @@ def run_whisper_transcription(media_path, **params):
     global _whisper_model, _whisper_force_cpu
     try:
         return _run_whisper_once(media_path, **params)
-    except RuntimeError as e:
-        if _whisper_force_cpu or "cuda" not in str(e).lower():
+    except (RuntimeError, ValueError) as e:
+        device_error = any(marker in str(e).lower() for marker in (
+            "cuda", "cublas", "cudnn", "out of memory", "target device or backend",
+        ))
+        if _whisper_device() == "cpu" or not device_error:
             raise
         print(f"⚠️ [ASR] whisper GPU failed ({e}) — retrying on CPU", flush=True)
         _whisper_force_cpu = True

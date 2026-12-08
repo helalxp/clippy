@@ -11,6 +11,107 @@ from reframe_v2 import (
 VERTICAL = 9 / 16
 
 
+def test_reference_camera_layout_adapts_only_scenes_with_a_detected_inset(monkeypatch):
+    import reframe_v2
+    monkeypatch.setattr(reframe_v2.camera_inset, "detect", lambda path, **kwargs: (1500, 800, 300, 200))
+    monkeypatch.setattr(reframe_v2.camera_inset, "present_in_scene",
+                        lambda path, box, start, end: start == 0)
+    monkeypatch.setattr(reframe_v2.camera_inset, "confirm_webcam", lambda *args, **kwargs: True)
+    strategies = ["GENERAL", "TRACK"]
+    insets = reframe_v2.reference_inset_scenes("clip.mp4", [(0, 50), (50, 100)], strategies)
+    assert strategies == ["INSET", "TRACK"]
+    assert insets == {0: (1500, 800, 300, 200)}
+
+
+def test_reference_camera_layout_keeps_gameplay_only_scenes(monkeypatch):
+    import reframe_v2
+    monkeypatch.setattr(reframe_v2.camera_inset, "detect", lambda path, **kwargs: None)
+    strategies = ["GENERAL"]
+    assert reframe_v2.reference_inset_scenes("clip.mp4", [(0, 50)], strategies) == {}
+    assert strategies == ["GENERAL"]
+
+
+def test_game_character_is_not_promoted_to_a_webcam(monkeypatch):
+    import reframe_v2
+    monkeypatch.setattr(reframe_v2.camera_inset, "detect", lambda path, **kwargs: (1500, 800, 300, 200))
+    monkeypatch.setattr(reframe_v2.camera_inset, "confirm_webcam", lambda *args, **kwargs: False)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'present_in_scene', lambda *args: True)
+    strategies = ["GENERAL"]
+    assert reframe_v2.reference_inset_scenes("clip.mp4", [(0, 50)], strategies) == {}
+    assert strategies == ["GENERAL"]
+
+
+def test_reference_camera_diagnostics_distinguish_decisions(monkeypatch):
+    import reframe_v2
+    box = (1500, 800, 300, 200)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'present_in_scene', lambda *args: True)
+    for candidate, confirmation, expected in [(None, None, 'candidate_not_found'),
+                                               (box, False, 'candidate_rejected'),
+                                               (box, None, 'verification_uncertain')]:
+        monkeypatch.setattr(reframe_v2.camera_inset, 'detect', lambda path, **kwargs: candidate)
+        monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *args, **kwargs: confirmation)
+        diagnostics = {}
+        reframe_v2.reference_inset_scenes('clip.mp4', [(0, 50)], ['WIDE'], diagnostics)
+        assert diagnostics['outcome'] == 'no_verified_scene'
+        assert diagnostics['scenes'][0]['outcome'] == expected
+
+    monkeypatch.setattr(reframe_v2.camera_inset, 'detect', lambda path, **kwargs: box)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *args, **kwargs: True)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'present_in_scene', lambda path, box, start, end: start == 0)
+    diagnostics = {}
+    reframe_v2.reference_inset_scenes('clip.mp4', [(0, 50), (50, 100)], ['WIDE', 'WIDE'], diagnostics)
+    assert [scene['outcome'] for scene in diagnostics['scenes']] == ['present', 'not_observed']
+
+
+def test_scene_candidate_fallback_requires_confirmation(monkeypatch):
+    import reframe_v2
+    box = (0, 0, 432, 320)
+    def detect(_path, **bounds):
+        return box if bounds.get('start_frame') == 0 else None
+    monkeypatch.setattr(reframe_v2.camera_inset, 'detect', detect)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'present_in_scene', lambda *_: True)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *a, **kw: None)
+    strategies, diagnostics = ['WIDE', 'WIDE'], {}
+    assert reframe_v2.reference_inset_scenes('clip.mp4', [(0, 80), (80, 130)], strategies, diagnostics) == {}
+    assert diagnostics['scenes'][0]['outcome'] == 'verification_uncertain'
+    monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *a, **kw: True)
+    assert reframe_v2.reference_inset_scenes('clip.mp4', [(0, 80), (80, 130)], strategies) == {0: box}
+    assert strategies == ['INSET', 'WIDE']
+
+
+def test_camera_diagnostics_round_trip_without_changing_ranges(tmp_path):
+    import layout_ranges
+    path = str(tmp_path / 'clip.mp4')
+    layout_ranges.write(path, [(0, 2, 'WIDE')], diagnostics={'outcome': 'verification_uncertain'})
+    assert layout_ranges.read(path) == [{'start': 0.0, 'end': 2.0, 'layout': 'wide'}]
+    assert layout_ranges.read_camera_diagnostics(path) == {'outcome': 'verification_uncertain'}
+
+
+def test_reference_solid_background_is_used_for_general_layout():
+    graph = general_filtergraph(1080, 1920, template_background={"mode": "solid", "color": "#123456"})
+    assert "drawbox=color=0x123456" in graph
+    assert "boxblur" not in graph
+
+
+def test_reference_solid_background_appears_in_rendered_video(tmp_path):
+    import shutil
+    import subprocess
+    import pytest
+    if not shutil.which('ffmpeg'):
+        pytest.skip('FFmpeg is required')
+    source = tmp_path / 'landscape.mp4'
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+                    'color=black:s=320x180:r=24:d=1', '-c:v', 'libx264',
+                    '-pix_fmt', 'yuv420p', str(source)], check=True)
+    graph = general_filtergraph(180, 320, orig_w=320, orig_h=180,
+                                template_background={'mode': 'solid', 'color': '#FF0000'})
+    frame = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(source), '-filter_complex', graph,
+                            '-map', '[v]', '-frames:v', '1', '-pix_fmt', 'rgb24',
+                            '-f', 'rawvideo', '-'], capture_output=True, check=True).stdout
+    red, green, blue = frame[:3]
+    assert red > 200 and green < 30 and blue < 30
+
+
 def test_sendcmd_lines_dedupe_to_change_points():
     xs = [100, 100, 100, 104, 104, 110]
     lines = dedupe_sendcmd_lines(xs, fps=30.0)

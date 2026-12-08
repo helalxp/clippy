@@ -77,7 +77,10 @@ const SubtitleBlock: React.FC<SubtitleBlockProps> = ({
   const currentTimeMs = blockStartMs + (frame / fps) * 1000;
   const activeIndex = getActiveWordIndex(block.words, currentTimeMs);
 
-  const positionStyle = POSITION_MAP[position] ?? POSITION_MAP.bottom;
+  const positionStyle = config.marginRatio != null && position !== "middle"
+    ? (position === "top" ? { top: `${config.marginRatio * 100}%`, bottom: "auto" }
+      : { bottom: `${config.marginRatio * 100}%`, top: "auto" })
+    : POSITION_MAP[position] ?? POSITION_MAP.bottom;
   const fontStack = getFontStack(style.fontFamily);
 
   // Background box style

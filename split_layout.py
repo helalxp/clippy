@@ -203,6 +203,20 @@ def split_filtergraph(orig_w, orig_h, out_w, out_h, left_centre, right_centre):
     )
 
 
+def side_by_side_filtergraph(orig_w, orig_h, out_w, out_h, left_centre, right_centre):
+    """Two equally sized vertical crops, preserving source left-to-right order."""
+    panel_w = (out_w // 2) // 2 * 2
+    crop_h = max(2, int(orig_h * max(0.3, min(SPLIT_TIGHTNESS, 1.0))) // 2 * 2)
+    crop_w = max(2, int(crop_h * panel_w / out_h) // 2 * 2)
+    def crop(centre):
+        x = max(0, min(int(centre[0] - crop_w / 2), orig_w - crop_w)) // 2 * 2
+        y = max(0, min(int(centre[1] - crop_h * .42), orig_h - crop_h)) // 2 * 2
+        return f'crop=w={crop_w}:h={crop_h}:x={x}:y={y},scale={panel_w}:{out_h}'
+    return (f'[0:v]split=2[la][ra];[la]{crop(left_centre)}[left];'
+            f'[ra]{crop(right_centre)}[right];[left][right]hstack=inputs=2,'
+            f'pad={out_w}:{out_h}:0:0,setsar=1[v]')
+
+
 # One sample per this many seconds of scene, within the bounds below. A fixed
 # count made long scenes fragile: on a 22s two-shot, 8 samples put the estimate
 # within one profile-turn of flipping the verdict. Sampling in proportion to
@@ -212,7 +226,7 @@ MIN_SAMPLES = 8
 MAX_SAMPLES = 24
 
 
-def detect_split_scenes(video_path, scenes, strategies, samples=None):
+def detect_split_scenes(video_path, scenes, strategies, samples=None, force=False):
     """Upgrade qualifying scenes to SPLIT.
 
     Returns ``{scene_index: (left_centre, right_centre)}``. Only scenes the
@@ -223,7 +237,7 @@ def detect_split_scenes(video_path, scenes, strategies, samples=None):
     import cv2
     import main as m
 
-    if not ENABLED:
+    if not ENABLED and not force:
         return {}
 
     cap = cv2.VideoCapture(video_path)

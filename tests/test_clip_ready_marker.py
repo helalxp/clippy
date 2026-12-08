@@ -41,9 +41,9 @@ class TestClipReadyMarker:
 
     def test_the_marker_never_reaches_the_user_log(self):
         _feed(self.job_id,
-              "🎬 Processing Clip 1",
+              "ðŸŽ¬ Processing Clip 1",
               "CLIP_READY 0 subtitled_1_My_Video_clip_1.mp4")
-        assert app.jobs[self.job_id]["logs"] == ["🎬 Processing Clip 1"]
+        assert app.jobs[self.job_id]["logs"] == ["ðŸŽ¬ Processing Clip 1"]
 
     def test_clips_arriving_out_of_order_keep_their_own_index(self):
         # CLIP_WORKERS renders three clips at once, so clip 3 can finish first.
@@ -74,6 +74,12 @@ class TestMainAnnouncesTheDeliveredFile:
         # The free plan's served file is a wm_ copy of the captioned final
         # (mark_delivery), so the marker must also come after that step.
         served_at = main_src.index("served = captioned or deliver_path")
-        mark_at = main_src.index("served = mark_delivery(served)")
-        marker_at = main_src.index('print(f"CLIP_READY {i} {os.path.basename(served)}")')
+        mark_at = main_src.index("served = mark_delivery(served)", served_at)
+        marker = 'print(f"CLIP_READY {i} {os.path.basename(served)}")'
+        marker_at = main_src.index(marker, mark_at)
+        template_output = main_src.index("served = str(applied.output_path)")
+        template_mark = main_src.index("served = mark_delivery(served)", template_output)
+        template_persist = main_src.index("persist_generated_clip(metadata_file", template_mark)
+        template_marker = main_src.index(marker)
+        assert template_output < template_mark < template_persist < template_marker < caption_at
         assert caption_at < served_at < mark_at < marker_at

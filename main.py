@@ -1421,7 +1421,7 @@ def trim_subtitle_band(input_video, band):
 
 def render_clip(input_video, final_output_video, output_format="auto",
                 force_strategy=None, crop_overrides=None, watermark=False,
-                subtitle_band=None):
+                subtitle_band=None, template_layout=None, template_background=None):
     """Route a cut clip through the right renderer for the chosen output format.
     vertical/auto -> 9:16 reframe, square -> 1:1 reframe, horizontal -> keep.
     ``force_strategy`` (e.g. 'WIDE'/'TRACK') pins every scene's layout — the
@@ -1437,14 +1437,14 @@ def render_clip(input_video, final_output_video, output_format="auto",
     trimmed = trim_subtitle_band(input_video, subtitle_band)
     try:
         return _render_clip(trimmed, final_output_video, output_format,
-                            force_strategy, crop_overrides, watermark)
+                            force_strategy, crop_overrides, watermark, template_layout, template_background)
     finally:
         if trimmed != input_video and os.path.exists(trimmed):
             os.remove(trimmed)
 
 
 def _render_clip(input_video, final_output_video, output_format,
-                 force_strategy, crop_overrides, watermark):
+                 force_strategy, crop_overrides, watermark, template_layout=None, template_background=None):
     if output_format == "horizontal":
         ok = finalize_clip_passthrough(input_video, final_output_video)
         if ok and watermark:
@@ -1454,7 +1454,8 @@ def _render_clip(input_video, final_output_video, output_format,
     return process_video_to_vertical(input_video, final_output_video, aspect_ratio=aspect,
                                      force_strategy=force_strategy,
                                      crop_overrides=crop_overrides,
-                                     watermark=watermark)
+                                     watermark=watermark, template_layout=template_layout,
+                                     template_background=template_background)
 
 
 # Watermark geometry, as fractions of the clip width/height.
@@ -1569,7 +1570,8 @@ def mark_delivery(final_path, marker=None):
 
 
 def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPECT_RATIO,
-                              force_strategy=None, crop_overrides=None, watermark=False):
+                              force_strategy=None, crop_overrides=None, watermark=False,
+                              template_layout=None, template_background=None):
     """
     Core logic to reframe a horizontal video to a target aspect ratio using
     scene detection and Active Speaker Tracking (MediaPipe).
@@ -1580,14 +1582,18 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
     """
     # v2 engine: analyze downscaled, render natively in ffmpeg. Any failure
     # falls back to the v1 frame loop below so a v2 edge case can't kill jobs.
+    if os.environ.get("REFRAME_ENGINE", "v2").strip().lower() == "v1" and template_layout is not None:
+        raise RuntimeError("Template layout requires the v2 reframe engine.")
     if os.environ.get("REFRAME_ENGINE", "v2").strip().lower() != "v1":
         try:
             import reframe_v2
             t0 = time.time()
-            result = reframe_v2.render(input_video, final_output_video, aspect_ratio,
-                                       force_strategy=force_strategy,
-                                       crop_overrides=crop_overrides,
-                                       watermark=watermark)
+            options = dict(force_strategy=force_strategy, crop_overrides=crop_overrides, watermark=watermark)
+            if template_layout is not None:
+                options['template_layout'] = template_layout
+            if template_background is not None:
+                options['template_background'] = template_background
+            result = reframe_v2.render(input_video, final_output_video, aspect_ratio, **options)
             print(f"   ⏱️ Reframe v2 total: {time.time() - t0:.1f}s")
             return result
         except Exception as e:
@@ -1595,9 +1601,9 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
             # through to v1 would quietly return an automatically framed clip,
             # and the user would see their correction vanish with no reason
             # given — so surface the failure instead of discarding their input.
-            if crop_overrides or force_strategy:
+            if crop_overrides or force_strategy or template_layout is not None:
                 raise RuntimeError(
-                    f"manual framing needs the v2 reframe engine, which failed "
+                    f"requested framing needs the v2 reframe engine, which failed "
                     f"({type(e).__name__}: {e})") from e
             print(f"   ⚠️ Reframe v2 failed ({type(e).__name__}: {e}) — "
                   f"falling back to v1 frame loop")
@@ -2336,6 +2342,7 @@ if __name__ == '__main__':
                         help="Output aspect: vertical/auto (9:16), horizontal (keep 16:9), square (1:1).")
     parser.add_argument('--transcript', type=str,
                         help="Path to a precomputed transcript JSON (transcribe_media shape); skips transcription.")
+    parser.add_argument('--template-id', type=str, help="Template snapshot stored inside the job output directory.")
 
     args = parser.parse_args()
     output_format = args.format
@@ -2604,6 +2611,19 @@ if __name__ == '__main__':
             with open(metadata_file, 'w') as f:
                 json.dump(clips_data, f, indent=2)
             print(f"   Saved metadata to {metadata_file}")
+            metadata_lock = threading.Lock()
+
+            template_storage = None
+            reference_layout = None
+            reference_background = None
+            if args.template_id:
+                from template_system.storage import LocalTemplateStorage
+                from template_system.generation import read_reference_layout
+                template_storage = LocalTemplateStorage(os.path.join(output_dir, "templates"))
+                template = template_storage.get(args.template_id)
+                reference_layout = read_reference_layout(template_storage, args.template_id)
+                if template.recipe.background.mode != 'original':
+                    reference_background = template.recipe.background.model_dump(mode='python')
 
             # 5. Process clips in parallel: each worker cuts + renders one
             # clip. Renders are mostly ffmpeg subprocesses (parallelize well);
@@ -2611,6 +2631,8 @@ if __name__ == '__main__':
             def _process_one_clip(i, clip):
                 start = clip['start']
                 end = clip['end']
+                if template_storage is not None:
+                    clip['template_application_error'] = 'Template rendering did not finish.'
                 print(f"\n🎬 Processing Clip {i+1}: {start}s - {end}s")
                 print(f"   Title: {clip.get('video_title_for_youtube_short', 'No Title')}")
 
@@ -2630,8 +2652,13 @@ if __name__ == '__main__':
                     # permanent: paying could not remove it from clips already
                     # made. Each worker writes only its own clip dict, so the
                     # re-dump after the pool is race-free.
+                    render_options = {'subtitle_band': source_subtitle_band}
+                    if reference_layout is not None:
+                        render_options['template_layout'] = reference_layout
+                    if reference_background is not None:
+                        render_options['template_background'] = reference_background
                     success = render_clip(clip_temp_path, clip_final_path, output_format,
-                                          subtitle_band=source_subtitle_band)
+                                          **render_options)
                     if success:
                         print(f"   🎞️ Clip {i+1} framed")
                     deliver_path = clip_final_path
@@ -2639,11 +2666,72 @@ if __name__ == '__main__':
                     # seam there, and /api/subtitle needs it again later.
                     import layout_ranges as _layouts
                     clip['layout_ranges'] = _layouts.read(clip_final_path)
+                    camera_diagnostics = _layouts.read_camera_diagnostics(clip_final_path)
+                    if camera_diagnostics:
+                        clip['camera_diagnostics'] = camera_diagnostics
                     # The hook was written from the transcript alone. When the
                     # render put this clip's meaning on the screen, rewrite hook
                     # and title from three of its frames BEFORE burning them.
                     if success and hook_grounding.wanted(clip['layout_ranges'], end - start):
                         hook_grounding.reground(clip_final_path, clip, transcript, start, end)
+                    if success and template_storage is not None:
+                        from template_system.generation import (render_generated_layers, caption_style_for_editor,
+                                                                watermark_clean_base)
+                        custom_wm = os.environ.get("CUSTOM_WATERMARK_PATH")
+                        base_processor = ((lambda path: watermark_clean_base(path, custom_wm, apply_custom_watermark))
+                                          if custom_wm else None)
+                        try:
+                            applied = render_generated_layers(
+                                template_storage, args.template_id, clip_final_path,
+                                transcript or {}, start, end, clip.get('viral_hook_text', ''),
+                                base_processor=base_processor,
+                                background_applied=bool(reference_background and clip.get('layout_ranges')
+                                                        and output_format != 'horizontal'))
+                        except Exception as error:
+                            clip['template_application_error'] = str(error)[:500]
+                            raise
+                        clip['template_application'] = applied.metadata
+                        if reference_background and any(
+                                item.get('layout') in {'screencast', 'wide'}
+                                for item in clip.get('layout_ranges') or []):
+                            clip['template_application']['warnings'].append(
+                                'The template background may differ in screen-focused scenes.')
+                        from template_system.generation import update_layout_note
+                        update_layout_note(clip['template_application'], reference_layout,
+                                           clip.get('layout_ranges'), output_format)
+                        if camera_diagnostics:
+                            clip['template_application']['camera_diagnostics'] = camera_diagnostics
+                            diagnostic_notes = {
+                                'candidate_not_found': 'No stable camera candidate was found; the source layout was retained.',
+                                'candidate_rejected': 'The candidate was not verified as a live camera; the source layout was retained.',
+                                'verification_uncertain': 'Camera verification was inconclusive; the source layout was retained.',
+                                'detection_unavailable': 'Camera detection was unavailable; the source layout was retained.',
+                            }
+                            diagnostic_note = diagnostic_notes.get(camera_diagnostics.get('outcome'))
+                            if diagnostic_note:
+                                clip['template_application']['warnings'].append(diagnostic_note)
+                        if applied.metadata['resolved_recipe']['captions']['enabled']:
+                            clip['caption_style'] = caption_style_for_editor(
+                                applied.metadata['resolved_recipe']['captions'],
+                                applied.metadata['resolved_recipe']['canvas'])
+                        if applied.hook_path:
+                            hook = applied.metadata['resolved_recipe']['hook']
+                            clip['auto_hook'] = {'text': hook['text'], 'position': hook['position'],
+                                                 'duration_seconds': hook['duration_seconds'], 'template': True}
+                        for warning in clip['template_application']['warnings']:
+                            print(f"   ⚠️ Template: {warning}")
+                        served = str(applied.output_path)
+                        if os.environ.get("WATERMARK") == "1":
+                            served = mark_delivery(served)
+                        clip.pop('template_application_error', None)
+                        from template_system.generation import persist_generated_clip
+                        try:
+                            persist_generated_clip(metadata_file, i, clip, metadata_lock)
+                        except Exception:
+                            clip['template_application_error'] = 'Template metadata could not be saved.'
+                            raise
+                        print(f"CLIP_READY {i} {os.path.basename(served)}")
+                        return True
                     captioned = None
                     split_ranges = _layouts.split_ranges(clip['layout_ranges'])
                     if success and os.environ.get("AUTO_HOOK") == "1":
@@ -2729,7 +2817,12 @@ if __name__ == '__main__':
 
             # Persist per-clip render results added by the workers (auto_hook)
             # so the editor can see what is already burned into each clip.
-            if any('auto_hook' in c or 'hook_grounding' in c for c in shorts):
+            if template_storage is not None:
+                from template_system.generation import persist_generated_clip
+                for i, clip in enumerate(shorts):
+                    if 'template_application_error' in clip:
+                        persist_generated_clip(metadata_file, i, clip, metadata_lock)
+            elif any('auto_hook' in c or 'hook_grounding' in c for c in shorts):
                 with open(metadata_file, 'w') as f:
                     json.dump(clips_data, f, indent=2)
 
