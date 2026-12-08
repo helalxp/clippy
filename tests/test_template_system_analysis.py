@@ -302,22 +302,6 @@ def test_analyze_reference_video_returns_evidence_and_coverage(tmp_path, monkeyp
         ),)
 
     monkeypatch.setattr(analysis_module, "extract_sample_frames", fake_extract)
-    monkeypatch.setattr(
-        analysis_module,
-        "measure_visual_samples",
-        lambda samples, root: tuple(
-            FrameVisualMeasurement(
-                timestamp_ms=sample.timestamp_ms,
-                dominant_colors=(),
-                mean_luminance=0.5,
-                luminance_stddev=0.1,
-                mean_saturation=0.2,
-                edge_density=0.3,
-                inter_sample_visual_change=None,
-            )
-            for sample in samples
-        ),
-    )
     progress = []
     result = analysis_module.analyze_reference_video(
         "unused.mp4",
@@ -335,7 +319,6 @@ def test_analyze_reference_video_returns_evidence_and_coverage(tmp_path, monkeyp
         "media_probe": 1.0,
         "scene_detection": 1.0,
         "frame_sampling": 1.0,
-        "visual_measurements": 1.0,
     }
     assert [sample.relative_path for sample in result.samples] == [
         "frame_001_0000002500ms.png",
@@ -376,7 +359,8 @@ def test_analyze_reference_video_preserves_partial_results(tmp_path, monkeypatch
     assert result.coverage["scene_detection"] == 0.0
     assert result.coverage["frame_sampling"] == 0.5
     assert len(result.samples) == 1
-    assert len(result.limitations) == 4
+    assert any("scene detector unavailable" in item for item in result.limitations)
+    assert any("decode failed" in item for item in result.limitations)
     assert any("brief captions" in item for item in result.limitations)
 
 
@@ -489,8 +473,8 @@ def test_real_ffmpeg_reference_analysis_pipeline(tmp_path):
     assert result.probe.height == 240
     assert any(abs(boundary - 1.0) <= 0.2 for boundary in result.scene_boundaries_seconds)
     assert result.samples
-    assert len(result.visual_measurements) == len(result.samples)
-    assert result.coverage["visual_measurements"] == 1.0
+    assert not result.visual_measurements
+    assert "visual_measurements" not in result.coverage
     analysis, assets = result.to_template_parts()
     assert analysis.status == "complete"
     assert len(assets) == len(result.samples)

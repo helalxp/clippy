@@ -56,4 +56,6 @@ def test_public_analysis_preselects_compatible_layout_and_keeps_override():
     result = app._public_template_analysis_job(store, job, include_report=True)
     assert result['suggested_layout'] == {'kind': 'camera_above_content', 'top_percent': 29}
     review['layout'] = {'kind': 'full_frame', 'top_percent': None}
-    assert app._public_template_analysis_job(store, job, include_report=True)['suggested_layout'] == review['layout']
+    updated = app._public_template_analysis_job(store, job, include_report=True)
+    assert updated['review']['layout'] == review['layout']
+    assert updated['suggested_layout'] == result['suggested_layout']

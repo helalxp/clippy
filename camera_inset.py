@@ -20,7 +20,6 @@ them with margin.
 """
 import os
 import json
-import math
 
 from ffmpeg_utils import template_backdrop
 
@@ -61,20 +60,6 @@ MAX_INSET_HEIGHT = 0.38
 # Measured on the two false positives this rule was written for: a real inset
 # moved 3-11px across samples, a presenter 316px.
 MAX_CENTRE_SPREAD = 0.05
-
-
-def parse_webcam_confirmation(payload):
-    """Return a decision only for a high-confidence, valid model answer."""
-    try:
-        data = json.loads(payload)
-        confidence = data['confidence']
-        if (isinstance(confidence, bool) or not isinstance(confidence, (int, float))
-                or not math.isfinite(confidence) or not 0.8 <= confidence <= 1):
-            return None
-        verdict = data['webcam']
-        return True if verdict == 'yes' else False if verdict == 'no' else None
-    except (TypeError, ValueError, KeyError):
-        return None
 
 
 _WEBCAM_VERDICT_SCHEMA = {

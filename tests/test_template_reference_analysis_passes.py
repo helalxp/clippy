@@ -44,7 +44,7 @@ def test_analysis_uses_separate_contracts_and_combines_evidence(reference):
     analyzer = GeminiReferenceAnalyzer(client=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)), consent_confirmed=True)
     report = analyzer.analyze(reference, "unused")
 
-    assert len(calls) == 3
+    assert len(calls) == 2
     assert report.summary == "An opening"
     assert report.text_regions[0].id == "caption"
     assert report.effects == []
@@ -110,7 +110,7 @@ def test_analysis_rejects_malformed_json(reference):
         analyzer.analyze(reference, "unused")
 
 
-def test_three_empty_passes_do_not_report_success(reference):
+def test_empty_passes_do_not_report_success(reference):
     def generate_content(**kwargs):
         return SimpleNamespace(parsed=None, text="{}")
 
@@ -151,7 +151,7 @@ def test_inline_payload_remains_below_gemini_wire_limit(reference, monkeypatch):
     ), "client_args": {"trust_env": False}, "async_client_args": {"trust_env": False}}) as client:
         report = GeminiReferenceAnalyzer(client=client, consent_confirmed=True).analyze(reference, "unused")
     assert report.summary == "Centered layout"
-    assert [len(batch) for batch in evidence_sets] == [4, 8, 8]
+    assert [len(batch) for batch in evidence_sets] == [4, 8]
     assert evidence_sets[0] != evidence_sets[1]
     assert "reference_frame_000" in evidence_sets[0][0]
     assert "reference_frame_023" in evidence_sets[0][-1]
@@ -206,14 +206,14 @@ def test_pixel_box_retries_only_the_invalid_pass(reference, corrected):
         report = analyzer.analyze(reference, "unused")
         assert report.text_regions[0].box.y == 0.28
         assert report.summary == "Composition"
-        assert len(prompts) == 4
+        assert len(prompts) == 3
     else:
         with pytest.raises(GeminiReferenceAnalysisError) as problem:
             analyzer.analyze(reference, "unused")
         assert problem.value.partial_report.summary == "Composition"
         assert not problem.value.partial_report.text_regions
         assert len(prompts) == 3
-    assert "Analyze only text and graphics" in prompts[1] and "Analyze only text and graphics" in prompts[2]
+    assert all("Prioritize spoken-dialogue captions" in prompt for prompt in prompts[1:])
     assert "do not use pixel coordinates" in prompts[2]
 
 

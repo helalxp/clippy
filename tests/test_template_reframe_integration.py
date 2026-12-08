@@ -34,8 +34,8 @@ def test_stacked_template_adapts_to_each_source(tmp_path, monkeypatch, has_camer
     monkeypatch.setattr(reframe_v2.screencast_layout, 'ENABLED', False)
     monkeypatch.setattr(reframe_v2.punch_in, 'ENABLED', False)
     monkeypatch.setattr(reframe_v2.camera_inset, 'detect',
-                        lambda _: (240, 0, 80, 60) if has_camera else None)
-    monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *args: True)
+                        lambda _, **kwargs: (240, 0, 80, 60) if has_camera else None)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *args, **kwargs: True)
     monkeypatch.setattr(reframe_v2.camera_inset, 'present_in_scene', lambda *args: True)
 
     assert reframe_v2.render(str(source), str(output), 9 / 16,
@@ -158,8 +158,8 @@ def test_picture_in_picture_respects_requested_corner_and_adapts(tmp_path, monke
     monkeypatch.setattr(reframe_v2.split_layout, 'detect_split_scenes', lambda *a: {})
     monkeypatch.setattr(reframe_v2.screencast_layout, 'ENABLED', False)
     monkeypatch.setattr(reframe_v2.punch_in, 'ENABLED', False)
-    monkeypatch.setattr(reframe_v2.camera_inset, 'detect', lambda _: (240, 0, 80, 60) if has_camera else None)
-    monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *a: True)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'detect', lambda _, **kwargs: (240, 0, 80, 60) if has_camera else None)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *a, **kwargs: True)
     monkeypatch.setattr(reframe_v2.camera_inset, 'present_in_scene', lambda *a: True)
     assert reframe_v2.render(str(source), str(output), 9 / 16,
         template_layout=ReferenceLayout(camera_on_top=False, kind='picture_in_picture',

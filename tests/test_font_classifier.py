@@ -128,6 +128,6 @@ def test_classifier_labels_accept_windows_checkout_line_endings(monkeypatch):
     original = Path.read_bytes
     def windows_lines(path):
         data = original(path)
-        return data.replace(b'\n', b'\r\n') if path.name == 'font_classifier_labels.yaml' else data
+        return data.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n') if path.name == 'font_classifier_labels.yaml' else data
     monkeypatch.setattr(Path, 'read_bytes', windows_lines)
     assert len(font_classifier._class_names()) == 3473

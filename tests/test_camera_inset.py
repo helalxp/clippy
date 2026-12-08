@@ -154,19 +154,19 @@ class TestUsable:
         assert usable((1500, 850, 350, 200), 1080)
 
 
-def test_webcam_confirmation_rejects_uncertain_or_low_confidence_answers():
-    from camera_inset import parse_webcam_confirmation
-    assert parse_webcam_confirmation('{"webcam": "yes", "confidence": 0.95}') is True
-    assert parse_webcam_confirmation('{"webcam": "no", "confidence": 0.95}') is False
-    assert parse_webcam_confirmation('{"webcam": "yes", "confidence": 0.5}') is None
-    assert parse_webcam_confirmation('{"webcam": "uncertain", "confidence": 0.95}') is None
-    assert parse_webcam_confirmation('not json') is None
+def test_webcam_confirmation_rejects_unclear_or_invalid_answers():
+    from camera_inset import _webcam_verdict
+    assert _webcam_verdict('{"verdict":"webcam"}') is True
+    assert _webcam_verdict('{"verdict":"not_webcam"}') is False
+    assert _webcam_verdict('{"verdict":"unclear"}') is None
+    assert _webcam_verdict('{"webcam":"yes","confidence":0.95}') is None
+    assert _webcam_verdict('not json') is None
 
 
 @pytest.mark.parametrize('verdict,expected', [
-    ('{"webcam":"yes","confidence":0.95}', True),
-    ('{"webcam":"no","confidence":0.95}', False),
-    ('{"webcam":"uncertain","confidence":0.95}', None),
+    ('{"verdict":"webcam"}', True),
+    ('{"verdict":"not_webcam"}', False),
+    ('{"verdict":"unclear"}', None),
 ])
 def test_webcam_verifier_focuses_on_candidate_and_retains_guard(monkeypatch, verdict, expected):
     import sys
@@ -195,7 +195,8 @@ def test_webcam_verifier_focuses_on_candidate_and_retains_guard(monkeypatch, ver
     monkeypatch.setitem(sys.modules, 'gemini_worker', pytypes.SimpleNamespace(raise_if_blocked=lambda _r: None))
     assert camera_inset.confirm_webcam('fixture.mp4', (0, 0, 50, 50)) is expected
     content = calls[0]['contents']
-    assert 'Judge only the candidate close-up' in content[0]
+    assert 'INSIDE the candidate crop, not the whole screen' in content[0]
+    assert 'A face alone is not enough' in content[0]
     assert content[1] == 'Candidate close-up:'
     assert content[3] == 'Full frame for context:'
 
