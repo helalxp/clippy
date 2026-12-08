@@ -1,24 +1,8 @@
-"""Remote MCP server: the whole pipeline as agent-callable tools at ``/mcp``.
+"""Optional standalone MCP transport for local Clippy.
 
-Stateless Streamable-HTTP transport (plain JSON responses, no SSE, no session
-ids) implemented directly over FastAPI — the protocol surface an MCP client
-actually needs for tools is three methods (initialize / tools/list / tools/call)
-plus notifications, and owning those ~200 lines beats carrying the full SDK as
-a dependency for them.
-
-Tools don't reimplement anything: each one is an in-process HTTP call back into
-this same app (httpx ASGITransport) with the caller's auth headers forwarded.
-Cloud mode therefore meters, gates and scopes agent calls exactly like
-dashboard calls — an ``osk_`` API key IS the user (see cloud/api_keys.py).
-Self-host keeps its BYOK semantics: no key required, ``X-Gemini-Key`` /
-env fallbacks apply unchanged.
-
-Connect with any MCP client, e.g.:
-    claude mcp add --transport http openshorts https://mcp.openshorts.app/mcp \
-        --header "Authorization: Bearer osk_..."
-
-(mcp.openshorts.app is a domain alias of the API app; api.openshorts.app/mcp
-serves the identical endpoint.)
+Tools call the local FastAPI app in-process. They use the request's
+X-Gemini-Key or the local environment when the selected tool requires Gemini.
+The managed desktop package does not include this standalone transport.
 """
 import json
 import os

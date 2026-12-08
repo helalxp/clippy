@@ -28,7 +28,7 @@ import punch_in
 import screencast_layout
 import layout_ranges
 import split_layout
-from ffmpeg_utils import (video_encode_args, blurred_backdrop, template_backdrop, escape_filter_value,
+from ffmpeg_utils import (video_encode_args, template_backdrop, escape_filter_value,
                           QUALITY_FAST, METADATA_SCRUB)
 from ffmpeg_threads import popen_ffmpeg, run_ffmpeg
 

@@ -126,3 +126,18 @@ def test_local_provider_key_resolution_preserves_header_precedence(monkeypatch):
     request = SimpleNamespace(headers={"X-Gemini-Key": "request-key"})
     assert asyncio.run(app.resolve_gemini(request)) == "request-key"
     assert asyncio.run(app.resolve_gemini(SimpleNamespace(headers={}))) == "environment-key"
+
+
+def test_retired_hosted_modules_are_not_available_to_local_entry_points():
+    assert not (ROOT / "cloud" / "__init__.py").exists()
+    assert not (ROOT / "requirements-billing.txt").exists()
+    retired = {"cloud", "stripe", "boto3"}
+    for path in ("app.py", "main.py", "mcp_server.py", "mcp_ui.py", "mcp_stdio.py"):
+        tree = _module_tree(path)
+        modules = set()
+        for item in ast.walk(tree):
+            if isinstance(item, ast.Import):
+                modules.update(alias.name.split(".")[0] for alias in item.names)
+            elif isinstance(item, ast.ImportFrom) and item.module:
+                modules.add(item.module.split(".")[0])
+        assert modules.isdisjoint(retired), path

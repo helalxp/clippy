@@ -15,7 +15,6 @@ Whoever updates a clip's metadata copies them into ``layout_ranges`` so
 /api/subtitle can find them after the sidecar is gone.
 """
 import json
-import os
 
 SIDECAR_SUFFIX = ".layout.json"
 

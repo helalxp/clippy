@@ -58,6 +58,9 @@ def test_whole_video_job_is_untouched(dirs, monkeypatch):
     assert "MAX_SOURCE_MINUTES" not in job["env"]
     assert resp.json()["partial"] is None
     assert job["partial"] is None
+    manifest = json.loads((dirs[0] / resp.json()["job_id"] / app_module._RESUME_FILE).read_text(encoding="utf-8"))
+    assert "reservation_id" not in manifest
+    assert "via_api_key" not in manifest
 
 
 def test_resumed_partial_job_keeps_its_cut(dirs, monkeypatch):

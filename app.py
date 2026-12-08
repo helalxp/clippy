@@ -14,18 +14,16 @@ import threading
 import json
 import shutil
 import glob
-import hashlib
 import hmac
 import time
 import zipfile
 import tempfile
-import math
 import itertools
 import functools
 import asyncio
 import signal
 import socket
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from dotenv import load_dotenv
 from typing import Any, Dict, Optional, List
@@ -528,11 +526,6 @@ def _strip_burned_hook(output_dir, filename):
         if not m or not os.path.exists(os.path.join(output_dir, m.group(1))):
             return filename
         filename = m.group(1)
-
-
-async def _deliver(request, job_id, filename):
-    """Return the existing local delivery filename without a hosted plan lookup."""
-    return filename
 
 
 def _media_guard(path: str) -> bool:
@@ -1147,7 +1140,7 @@ def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, water
             json.dump({
                 "cmd": cmd, "priority": priority,
                 "user_id": None if user_id is None else str(user_id),
-                "reservation_id": reservation_id,
+                **({"reservation_id": reservation_id} if reservation_id is not None else {}),
                 "watermark": bool(watermark), "attempts": 0,
                 # The caller's webhook must survive a redeploy: a pipeline that
                 # relies on the callback would otherwise hang forever on a job
@@ -1164,7 +1157,7 @@ def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, water
                 "source_cap_minutes": source_cap_minutes,
                 # The probe's "statics bot-checked for this video" verdict.
                 "skip_statics": bool(skip_statics),
-                "via_api_key": bool(via_api_key),
+                **({"via_api_key": True} if via_api_key else {}),
                 "community_candidate_id": community_candidate_id,
                 "whisper_gpu": whisper_gpu,
             }, f)
@@ -4241,7 +4234,7 @@ async def process_endpoint(
 
     print(f"[attestation] job={job_id} ip={attestation['ip']} source={attestation['source']} ack=true")
 
-    user_id, priority, reservation_id, user_plan, partial = None, 2, None, None, None
+    user_id, priority, reservation_id, partial = None, 2, None, None
 
     # Pre-flight quality gate: probe the offered resolution BEFORE starting, so
     # the user can abort (refresh cookies / update yt-dlp) instead of burning
@@ -4277,10 +4270,6 @@ async def process_endpoint(
         # main.py cuts the source down to this many minutes before anything
         # reads it, so the whole pipeline (and the editor) sees a short video.
         env["MAX_SOURCE_MINUTES"] = str(partial["processed_minutes"])
-    if user_plan == "free":
-        # Free-plan clips carry a burned-in watermark (applied by the main.py
-        # subprocess after each clip renders).
-        env["WATERMARK"] = "1"
 
     # Absolute-URL base for the webhook payload: explicit env wins (the API may
     # sit behind a proxy whose forwarded headers we can't trust), else what the
@@ -5025,7 +5014,6 @@ async def edit_clip(
             if recap:
                 edited_filename = os.path.basename(recap)
 
-        edited_filename = await _deliver(request, req.job_id, edited_filename)
         new_video_url = f"/videos/{req.job_id}/{edited_filename}"
 
         # Persist the new current file like /api/subtitle does: in-memory job
@@ -5451,7 +5439,6 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
     try:
         loop = asyncio.get_event_loop()
         served_name, _clean_recut_name = await loop.run_in_executor(None, run_recut)
-        served_name = await _deliver(request, req.job_id, served_name)
 
         new_video_url = f"/videos/{req.job_id}/{served_name}"
         new_recipe = {"v": 1, "segments": segments,
@@ -5808,7 +5795,7 @@ async def set_clip_background(req: ClipBackgroundRequest, request: Request):
             status_code=500,
             detail=f"Could not render background: {type(exc).__name__}",
         )
-    served_name = await _deliver(request, req.job_id, out_name)
+    served_name = out_name
     updates = {
         "video_url": f"/videos/{req.job_id}/{served_name}",
         "background": {"mode": req.mode, "color": color if req.mode == "solid" else None},
@@ -5898,7 +5885,7 @@ async def edit_clip_watermark(
              "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
              "-crf", "18", "-c:a", "copy", "-movflags", "+faststart", out_path],
             capture_output=True, text=True, timeout=600, check=True)
-        served_name = await _deliver(request, job_id, out_name)
+        served_name = out_name
         updates = {"video_url": f"/videos/{job_id}/{served_name}",
                    "watermark": {"x": x, "y": y, "width_fraction": width_fraction}}
         clip.update(updates)
@@ -6038,7 +6025,6 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
     try:
         loop = asyncio.get_event_loop()
         served_name, _clean = await loop.run_in_executor(None, run)
-        served_name = await _deliver(request, req.job_id, served_name)
 
         new_video_url = f"/videos/{req.job_id}/{served_name}"
         new_recipe = {"v": 1, "segments": segments,
@@ -6407,7 +6393,6 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-    output_filename = await _deliver(request, req.job_id, output_filename)
 
     # 3. Update Result and Metadata
     # Update InMemory Jobs
@@ -6492,7 +6477,6 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
 
     # Free plan: the un-captioned file is served through its wm_ copy, which
     # is reused when the clip shipped that way (no encode).
-    filename = await _deliver(request, req.job_id, filename)
     new_url = f"/videos/{req.job_id}/{filename}"
     if req.clip_index < len(job.get('result', {}).get('clips', [])):
         job['result']['clips'][req.clip_index]['video_url'] = new_url
@@ -6609,7 +6593,6 @@ async def add_hook(req: HookRequest, request: Request):
         if recap:
             output_filename = os.path.basename(recap)
 
-    output_filename = await _deliver(request, req.job_id, output_filename)
 
     # Record the burned hook so the editor knows what the clip carries (the
     # auto-hook pipeline writes the same key).
@@ -6733,7 +6716,6 @@ async def translate_clip(
     await loop.run_in_executor(
         None, lambda: mark_ai_generated(output_path, "AI voice dubbing"))
 
-    output_filename = await _deliver(request, req.job_id, output_filename)
 
     # Update InMemory Jobs
     if req.clip_index < len(job['result']['clips']):

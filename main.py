@@ -32,7 +32,7 @@ from clip_selection import (build_transcript_windows, clip_count_targets,
                             clip_duration_bounds, dedupe_overlapping,
                             score_batches, shortlist_target,
                             snap_clip_to_words, trim_to_best)
-from ffmpeg_utils import (video_encode_args, audio_encode_args, cut_clip, QUALITY,
+from ffmpeg_utils import (video_encode_args, cut_clip, QUALITY,
                           QUALITY_FAST, METADATA_SCRUB)
 from ffmpeg_threads import encoder_thread_args, popen_ffmpeg, run_ffmpeg
 from dotenv import load_dotenv
@@ -850,7 +850,7 @@ def download_youtube_video(url, output_dir=".", on_audio=None):
     # signed links; refresh through the host's page so yt-dlp gets the file.
     import file_hosts
     url = file_hosts.resolve(url)
-    # Cloud mode rejects these at the probe; this is the self-host path.
+    # Reject YouTube pages that are not a single video before downloading.
     from yt_clients import NotASingleVideo, youtube_non_video_reason
     reason = youtube_non_video_reason(url)
     if reason:
@@ -1097,7 +1097,7 @@ def download_youtube_video(url, output_dir=".", on_audio=None):
     used_proxy = False
     # Every attempt, with its bytes and failure text: printed as PROXY_ROUTE=
     # below so app.py can keep a durable trail of WHY a job reached the paid
-    # proxy (the container log rotates within the hour; see cloud/proxy_ledger).
+    # proxy in the local diagnostic output.
     attempt_log = []
     for label, ea, fmt, proxy, cookies in attempts:
         # A 403 on the media fetch is usually transient: the googlevideo URL is
@@ -1677,7 +1677,7 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
     # Global tracker for single-person shots
     speaker_tracker = SpeakerTracker(cooldown_frames=30)
 
-    # Per-stage wall time (server-side diagnostics; hidden from cloud logs).
+    # Per-stage wall time for local diagnostics.
     stage_seconds = {'detect': 0.0, 'write': 0.0}
     loop_started = time.time()
 

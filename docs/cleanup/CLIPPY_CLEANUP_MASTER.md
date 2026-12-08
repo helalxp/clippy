@@ -201,3 +201,8 @@ Baseline: `4d4894c` on the local performance branch. Inventory: 563 tracked file
 - **Correctness:** retry must reject a missing, malformed or changed transcript without repeating work, and asynchronous job responses must not overwrite a newer job. A later webcam verification failure must not erase earlier confirmed scenes.
 - **Kept deliberately:** native and browser renderers, local Library and legacy project reads, Community Highlights OAuth, per-session API protection, path and secret guards, video rights checks and user data. Repository cleanup does not decommission external services or delete credentials or databases.
 - **Follow-up:** profile startup and record measurements before tuning. The Remotion service now caps terminal statuses at 256 and expires them after 30 minutes without deleting outputs or expiring active jobs. Revisit relative caption anchoring only with explicit output expectations.
+
+### Final local follow-up
+- Removed the defunct Publish control from the standalone MCP clip preview; playback and resource compatibility are unchanged.
+- Removed confirmed unused imports. Kept the template interpretation class that is still re-exported publicly.
+- New local jobs omit empty retired billing fields; the older job format can still be read. No hosted billing package, external account backend, or stale hosted MCP URL is used. Defensive filtering of inherited credentials remains intentional.
