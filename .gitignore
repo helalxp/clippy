@@ -63,3 +63,6 @@ desktop/.runtime-test-work/
 desktop/.runtime-test-assets/
 desktop/.test-tools/
 testResults.xml
+
+# Local Tauri build log
+/tauri_build.log

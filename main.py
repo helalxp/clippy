@@ -9,8 +9,6 @@ import threading
 import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from scenedetect import open_video, SceneManager
-from scenedetect.detectors import ContentDetector
 from ultralytics import YOLO
 import torch
 import os
@@ -19,7 +17,6 @@ import numpy as np
 from tqdm import tqdm
 import yt_dlp
 import mediapipe as mp
-# import whisper (replaced by faster_whisper inside function)
 from google import genai
 from google.genai import types as genai_types
 

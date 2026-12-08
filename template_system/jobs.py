@@ -21,7 +21,6 @@ from typing import Any
 
 from .analysis import (
     ReferenceAnalysisCancelled,
-    ReferenceAnalysisError,
     analyze_reference_video,
 )
 from .providers.reference_video import (
