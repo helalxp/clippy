@@ -34,12 +34,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 from typing import Any, Dict, Optional, List
 from contextlib import asynccontextmanager
-from fastapi import APIRouter, FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks
+from fastapi import APIRouter, FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from starlette.background import BackgroundTask
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StrictBool
 import recut
 import layout_ranges
 import watermarked
@@ -602,6 +602,9 @@ def _clips_actually_rendered(job_id, output_dir, base_name, clips):
     ready_files = (jobs.get(job_id) or {}).get('ready_files') or {}
     kept = []
     for i, clip in enumerate(clips):
+        if clip.get('template_application_error'):
+            print(f"⚠️ Clip {i + 1} of {job_id} could not apply its template — dropping it from the result.")
+            continue
         clip_filename = (ready_files.get(i)
                          or _canonical_clip_file(output_dir, base_name, i))
         clip_path = os.path.join(output_dir, clip_filename)
@@ -698,6 +701,24 @@ def _media_guard(path: str) -> bool:
     return not watermarked.job_is_marked(os.path.join(OUTPUT_DIR, job_id))
 
 
+def _template_caption_fonts_dir(clip, output_dir, font_name):
+    application = clip.get('template_application') or {}
+    caption = (application.get('resolved_recipe') or {}).get('captions') or {}
+    asset_id = caption.get('font_asset_id')
+    if not asset_id or caption.get('font_family') != font_name:
+        from template_system.adapters.font_lookup import windows_font
+        installed, fallback = windows_font(font_name) if font_name else (None, False)
+        return str(installed.parent) if installed and not fallback else None
+    from template_system.storage import LocalTemplateStorage
+    root = Path(output_dir) / 'templates'
+    if not root.is_dir():
+        raise RuntimeError('The template font is no longer available.')
+    asset, path = LocalTemplateStorage(root).get_asset(application['template_id'], asset_id)
+    if not asset.media_type.startswith('font/'):
+        raise ValueError('The template caption asset is not a font.')
+    return str(path.parent)
+
+
 def _reapply_captions(job_id, clip_index, video_path):
     """Re-burn the default captions onto a freshly derived file.
 
@@ -734,6 +755,11 @@ def _reapply_captions(job_id, clip_index, video_path):
                                            transcript.get('language', 'en'))
             start, end = 0.0, transcript['segments'][0]['end']
         if clip.get('caption_style'):
+            fonts_dir = _template_caption_fonts_dir(clip, os.path.dirname(video_path),
+                                                   clip['caption_style'].get('font_name'))
+            if fonts_dir:
+                return _restyle_captions(video_path, transcript, start, end,
+                                         clip['caption_style'], clip.get('layout_ranges'), fonts_dir=fonts_dir)
             return _restyle_captions(video_path, transcript, start, end,
                                      clip['caption_style'],
                                      clip.get('layout_ranges'))
@@ -754,7 +780,7 @@ CAPTION_STYLE_FIELDS = (
     "style", "position", "font_size", "font_name", "font_color",
     "border_color", "border_width", "bg_color", "bg_opacity",
     "highlight_color", "effect", "base_opacity", "uppercase", "reveal",
-    "shadow", "max_chars", "max_duration")
+    "shadow", "max_chars", "max_duration", "margin_v")
 
 
 def _words_transcript(words, language="en"):
@@ -773,7 +799,7 @@ def _words_transcript(words, language="en"):
 
 
 def _burn_caption_style(video_path, out_path, sub_path, transcript, start, end,
-                        style, split_ranges=None):
+                        style, split_ranges=None, fonts_dir=None):
     """Generate the caption file for ``style`` (CAPTION_STYLE_FIELDS, a
     missing field takes the SubtitleRequest default) and burn it onto
     ``video_path``. Returns False when no words fall in the range."""
@@ -793,26 +819,35 @@ def _burn_caption_style(video_path, out_path, sub_path, transcript, start, end,
             bg_opacity=s["bg_opacity"], effect=s["effect"],
             base_opacity=s["base_opacity"], uppercase=s["uppercase"],
             reveal=s["reveal"], shadow=s["shadow"])
+        anchor = (style or {}).get("anchor")
+        aspect = (style or {}).get("canvas_aspect")
+        if (isinstance(anchor, (list, tuple)) and len(anchor) == 2
+                and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in anchor)
+                and isinstance(aspect, (int, float)) and 0 < aspect <= 10):
+            opts.update(anchor=anchor, canvas_aspect=aspect)
         if max_chars is not None:
             opts["max_chars"] = max_chars
         if max_duration is not None:
             opts["max_duration"] = max_duration
+        if s['margin_v'] is not None:
+            opts['margin_v'] = max(0, min(120, int(s['margin_v'])))
         ok = generate_ass(transcript, start, end, sub_path, **opts)
     else:
         ok = generate_srt(transcript, start, end, sub_path,
                           max_chars or 20, max_duration or 2.0)
     if not ok:
         return False
+    font_options = {'fonts_dir': fonts_dir} if fonts_dir else {}
     burn_subtitles(video_path, sub_path, out_path,
                    alignment=s["position"], fontsize=s["font_size"],
                    font_name=s["font_name"], font_color=s["font_color"],
                    border_color=s["border_color"], border_width=s["border_width"],
-                   bg_color=s["bg_color"], bg_opacity=s["bg_opacity"])
+                   bg_color=s["bg_color"], bg_opacity=s["bg_opacity"], **font_options)
     return True
 
 
 def _restyle_captions(video_path, transcript, start, end, style,
-                      layout=None):
+                      layout=None, fonts_dir=None):
     """Burn a recorded caption style next to ``video_path`` with the naming
     auto_caption_clip uses (``subtitled_<ts>_<file>``, so the walk-backs find
     the clean file). Returns the captioned path, or None (no words, failure)."""
@@ -828,8 +863,9 @@ def _restyle_captions(video_path, transcript, start, end, style,
         output_dir, f"subtitled_{generation_id}_{os.path.basename(video_path)}")
     seams = layout_ranges.split_ranges(layout or layout_ranges.read(video_path))
     try:
+        font_options = {'fonts_dir': fonts_dir} if fonts_dir else {}
         if not _burn_caption_style(video_path, out_path, sub_path, transcript,
-                                   start, end, style, seams):
+                                   start, end, style, seams, **font_options):
             return None
         return out_path
     except Exception as e:
@@ -844,8 +880,68 @@ def _recut_captioner(clip):
     style = clip.get('caption_style')
     if not style:
         return None
-    return lambda path, transcript, start, end: _restyle_captions(
-        path, transcript, start, end, style)
+    def caption(path, transcript, start, end):
+        fonts_dir = _template_caption_fonts_dir(clip, os.path.dirname(path), style.get('font_name'))
+        options = {'fonts_dir': fonts_dir} if fonts_dir else {}
+        return _restyle_captions(path, transcript, start, end, style, **options)
+    return caption
+
+
+def _template_recut_options(clip, output_dir, transcript, duration, *, reframe):
+    """Rebuild template layers on recuts without replacing user caption edits."""
+    application = clip.get('template_application')
+    if not application:
+        return {}
+    from template_system.generation import read_reference_layout, render_generated_layers, watermark_clean_base
+    from template_system.storage import LocalTemplateStorage
+
+    snapshot_root = Path(output_dir) / 'templates'
+    if not snapshot_root.is_dir():
+        raise RuntimeError('The saved template for this clip is unavailable; its styling cannot be safely rebuilt.')
+    storage = LocalTemplateStorage(snapshot_root)
+    template_id = application['template_id']
+    hook = clip.get('auto_hook') or {}
+    layout = read_reference_layout(storage, template_id) if reframe else None
+    background = application.get('reference_background') if reframe else None
+
+    def apply_layers(path):
+        watermark = Path(output_dir) / 'custom_watermark.png'
+        base_processor = None
+        if reframe and watermark.is_file():
+            from main import apply_custom_watermark
+            base_processor = lambda base: watermark_clean_base(base, watermark, apply_custom_watermark)
+        result = render_generated_layers(
+            storage, template_id, path, transcript or {}, 0, duration, hook.get('text', ''),
+            recipe_override=application['resolved_recipe'], render_visuals=reframe,
+            render_hook=bool(hook.get('template')), render_captions=False, base_processor=base_processor,
+            background_applied=bool(background))
+        output = str(result.output_path)
+        if hook.get('text') and not hook.get('template'):
+            from hooks import add_hook_to_video
+            target = os.path.join(output_dir, f"hooked_{time.time_ns()}_{os.path.basename(output)}")
+            add_hook_to_video(output, hook['text'], target,
+                position=hook.get('position') or 'auto',
+                font_scale={'S': 0.8, 'M': 1.0, 'L': 1.3}.get(hook.get('size'), 1.0),
+                duration=hook.get('duration_seconds'), style=hook.get('style') or 'pill',
+                font=hook.get('font'), layout_ranges=clip.get('layout_ranges'))
+            output = target
+        return output
+
+    return {'postprocessor': apply_layers, 'template_layout': layout, 'template_background': background}
+
+
+def _recut_template_application(clip, output_dir, ranges, output_format, *, manual=False):
+    """Refresh template adaptation after a successful source-based rerender."""
+    application = clip.get('template_application')
+    if not application:
+        return None
+    from template_system.generation import read_reference_layout, update_layout_note
+    from template_system.storage import LocalTemplateStorage
+    updated = dict(application)
+    storage = LocalTemplateStorage(Path(output_dir) / 'templates')
+    layout = read_reference_layout(storage, application['template_id'])
+    update_layout_note(updated, layout, ranges, output_format, manual=manual)
+    return updated
 
 
 def _recover_jobs_from_disk():
@@ -1197,7 +1293,7 @@ def _install_drain_signal_handler():
 def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, watermark,
                            webhook_url=None, webhook_secret=None, base_url=None,
                            partial=None, source_cap_minutes=None, skip_statics=False,
-                           via_api_key=False, community_candidate_id=None):
+                           via_api_key=False, community_candidate_id=None, whisper_gpu=None):
     try:
         path = os.path.join(OUTPUT_DIR, job_id, _RESUME_FILE)
         with open(path, "w") as f:
@@ -1223,6 +1319,7 @@ def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, water
                 "skip_statics": bool(skip_statics),
                 "via_api_key": bool(via_api_key),
                 "community_candidate_id": community_candidate_id,
+                "whisper_gpu": whisper_gpu,
             }, f)
         return True
     except Exception as e:
@@ -1299,6 +1396,8 @@ def _resume_interrupted_jobs() -> set:
 
         # Rebuild the environment without storing secrets in the manifest.
         env = child_env()
+        if m.get("whisper_gpu") in ("0", "1"):
+            env["CLIPPY_WHISPER_GPU"] = m["whisper_gpu"]
         if m.get("watermark"):
             env["WATERMARK"] = "1"
         else:
@@ -2154,6 +2253,9 @@ async def lifespan(app: FastAPI):
     restore_community_highlights_state()
     # Rehydrate finished jobs from disk before serving (survives restarts).
     _recover_jobs_from_disk()
+    # Resume local reference-analysis jobs interrupted by a desktop restart.
+    if not BILLING_ENABLED:
+        _resume_template_analysis_jobs()
     # Re-enqueue jobs that were mid-processing when we stopped (redeploy). Their
     # reservations must survive the orphan sweep so the resumed run can settle them.
     _resume_interrupted_jobs()
@@ -2227,6 +2329,12 @@ _LIBRARY_MEDIA_PATH_RE = re.compile(
     r"^/api/library/projects/[0-9a-f-]{36}/(?:thumbnail|clips/[0-9a-f-]+/(?:thumbnail|video))$",
     re.IGNORECASE,
 )
+_TEMPLATE_ANALYSIS_EVIDENCE_PATH_RE = re.compile(
+    r"^/api/template-analysis/jobs/tjob_[a-f0-9]{32}/evidence/reference_frame_[0-9]{3}$"
+)
+_TEMPLATE_ANALYSIS_SOURCE_PATH_RE = re.compile(
+    r"^/api/template-analysis/jobs/tjob_[a-f0-9]{32}/source$"
+)
 
 
 def _assert_data_storage_available() -> None:
@@ -2285,8 +2393,13 @@ async def require_desktop_api_token(request: Request, call_next):
     # session token in the query string only for exact read-only Library media routes.
     media_paths = ("/videos/", "/thumbnails/", "/reference-templates-media/")
     library_media = _LIBRARY_MEDIA_PATH_RE.fullmatch(request.url.path) is not None
+    template_evidence_media = _TEMPLATE_ANALYSIS_EVIDENCE_PATH_RE.fullmatch(request.url.path) is not None
+    template_source_media = _TEMPLATE_ANALYSIS_SOURCE_PATH_RE.fullmatch(request.url.path) is not None
     if not supplied and request.method in ("GET", "HEAD") and (
-        request.url.path.startswith(media_paths) or library_media
+        request.url.path.startswith(media_paths)
+        or library_media
+        or template_evidence_media
+        or template_source_media
     ):
         supplied = request.query_params.get("token", "")
     if not _DESKTOP_API_TOKEN or not supplied or not hmac.compare_digest(supplied, _DESKTOP_API_TOKEN):
@@ -2708,7 +2821,7 @@ async def get_local_whisper_model():
     """Return Whisper choices and the user's separately managed model selection."""
     from clippy_local_models import (
         WHISPER_MODELS, get_whisper_selection, list_download_tasks,
-        models_root, validate_whisper_model_path,
+        models_root, validate_whisper_model_path, whisper_hardware_acceleration,
     )
 
     selected = get_whisper_selection()
@@ -2730,6 +2843,8 @@ async def get_local_whisper_model():
         })
     return {
         "selection": selected,
+        "hardware_acceleration": whisper_hardware_acceleration(),
+        "device_override": bool(os.environ.get("WHISPER_DEVICE")),
         "models": catalog,
         "downloads": list_download_tasks(),
         "model_storage": str(models_root()),
@@ -2738,6 +2853,21 @@ async def get_local_whisper_model():
             "setup. Whisper model weights are separate and are managed here."
         ),
     }
+
+
+class WhisperHardwareSettingsRequest(BaseModel):
+    hardware_acceleration: StrictBool
+
+
+@app.post("/api/local-models/whisper/hardware")
+async def set_whisper_hardware(payload: WhisperHardwareSettingsRequest):
+    from clippy_local_models import update_whisper_preferences
+
+    try:
+        update_whisper_preferences(hardware_acceleration=payload.hardware_acceleration)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail="Could not save Whisper settings.") from exc
+    return {"hardware_acceleration": payload.hardware_acceleration}
 
 
 @app.post("/api/local-models/whisper/select")
@@ -3064,6 +3194,647 @@ async def delete_upload(upload_id: str, request: Request):
 
 
 # --------------------------------------------------------------------------- #
+# Template reference-analysis workbench
+# --------------------------------------------------------------------------- #
+_TEMPLATE_ANALYSIS_LOG = logging.getLogger("clippy.template_analysis")
+_TEMPLATE_ANALYSIS_TASKS: dict[str, asyncio.Task] = {}
+_TEMPLATE_ANALYSIS_SEMAPHORE = asyncio.Semaphore(1)
+
+
+def _template_analysis_store():
+    from template_system.jobs import AnalysisJobStore
+    return AnalysisJobStore(Path(DATA_DIR) / "template-analysis")
+
+
+
+def _template_system_storage():
+    from template_system.storage import LocalTemplateStorage
+    return LocalTemplateStorage(Path(DATA_DIR) / "templates")
+
+
+def _public_template_system_document(document, storage=None) -> Dict[str, Any]:
+    saved_layout = None
+    if storage is not None and any(asset.id == "reference_report" for asset in document.assets):
+        from template_system.storage import TemplateStorageError
+
+        try:
+            _, path = storage.get_asset(document.id, "reference_report")
+            archive = json.loads(path.read_text(encoding="utf-8"))
+            review = archive.get("review") if isinstance(archive, dict) else None
+            layout = review.get("layout") if isinstance(review, dict) else None
+            if isinstance(layout, dict):
+                saved_layout = {key: layout[key] for key in ("kind", "top_percent", "content_fit")
+                                if key in layout}
+                if (saved_layout.get("kind") in {"camera_above_content", "camera_below_content"}
+                        and not saved_layout.get("content_fit")
+                        and archive.get("content_fit") in {"cover", "contain"}):
+                    saved_layout["content_fit"] = archive["content_fit"]
+        except (OSError, ValueError, TemplateStorageError):
+            _TEMPLATE_ANALYSIS_LOG.warning("Could not read saved layout for template %s", document.id)
+    return {
+        "id": document.id,
+        "revision": document.revision,
+        "name": document.name,
+        "description": document.description,
+        "category": document.category,
+        "tags": list(document.tags),
+        "updated_at": document.updated_at.isoformat(),
+        "origin": document.origin.model_dump(mode="json"),
+        "analysis_limitations": list(document.analysis.limitations),
+        "capabilities": [item.model_dump(mode="json") for item in document.capabilities],
+        "recipe": document.recipe.model_dump(mode="json"),
+        "saved_layout": saved_layout,
+    }
+
+
+def _public_template_analysis_job(
+    store, job: Dict[str, Any], *, include_report: bool = False
+) -> Dict[str, Any]:
+    public_fields = (
+        "id", "name", "category", "original_filename", "source_size_bytes",
+        "source_sha256", "gemini_consent", "status", "stage", "progress",
+        "ai_status", "ai_error", "error", "created_at", "updated_at", "completed_at",
+    )
+    result = {key: job.get(key) for key in public_fields}
+    if include_report:
+        result["report"] = store.get_report(job["id"])
+        if job.get("status") in {"completed", "partial"}:
+            from template_system.layout_measurement import report_with_boundary
+            result["report"] = report_with_boundary(store, job["id"], result["report"])
+        result["review"] = store.get_review(job["id"])
+        if (
+            job.get("status") in {"completed", "partial"}
+            and result["report"]
+            and result["report"].get("ai_status") in {"complete", "partial"}
+            and result["report"].get("ai_report")
+        ):
+            from template_system.layout_catalog import suggested_layout
+            result["suggested_layout"] = suggested_layout(
+                result["report"]["ai_report"], {**result["review"], "layout": None},
+                (result["report"].get("deterministic") or {}).get("horizontal_boundary"),
+                include_unreviewed=True,
+            )
+    return result
+
+
+async def _run_template_analysis_job(job_id: str, api_key: str | None = None):
+    async with _TEMPLATE_ANALYSIS_SEMAPHORE:
+        store = None
+        try:
+            from template_system.jobs import execute_reference_analysis_job
+            from template_system.providers.reference_video import GeminiReferenceAnalyzer
+
+            store = _template_analysis_store()
+            analyzer_factory = None
+            if api_key:
+                analyzer_factory = lambda **kwargs: GeminiReferenceAnalyzer(api_key=api_key, **kwargs)
+            await asyncio.to_thread(
+                execute_reference_analysis_job, store, job_id,
+                analyzer_factory=analyzer_factory,
+            )
+        except Exception:
+            _TEMPLATE_ANALYSIS_LOG.exception(
+                "Unexpected reference-analysis worker failure: job_id=%s", job_id
+            )
+            if store is not None:
+                try:
+                    store.update(
+                        job_id, status="failed", stage="failed",
+                        error="Unexpected worker failure. See backend.log for its traceback.",
+                        completed_at=datetime.now(timezone.utc).isoformat(),
+                    )
+                except Exception:
+                    _TEMPLATE_ANALYSIS_LOG.exception(
+                        "Could not persist reference-analysis worker failure: job_id=%s",
+                        job_id,
+                    )
+
+
+def _schedule_template_analysis_job(job_id: str, api_key: str | None = None) -> None:
+    existing = _TEMPLATE_ANALYSIS_TASKS.get(job_id)
+    if existing is not None and not existing.done():
+        return
+    task = _create_data_background_task(
+        _run_template_analysis_job(job_id, api_key),
+    )
+    _TEMPLATE_ANALYSIS_TASKS[job_id] = task
+
+    def finished(done: asyncio.Task) -> None:
+        if _TEMPLATE_ANALYSIS_TASKS.get(job_id) is done:
+            _TEMPLATE_ANALYSIS_TASKS.pop(job_id, None)
+        if done.cancelled():
+            _TEMPLATE_ANALYSIS_LOG.warning("Reference-analysis background task was cancelled: job_id=%s", job_id)
+            return
+        try:
+            error = done.exception()
+            if error is not None:
+                _TEMPLATE_ANALYSIS_LOG.error(
+                    "Reference-analysis background task exited unexpectedly: job_id=%s",
+                    job_id,
+                    exc_info=(type(error), error, error.__traceback__),
+                )
+        except Exception:
+            _TEMPLATE_ANALYSIS_LOG.exception("Could not inspect reference-analysis task result: job_id=%s", job_id)
+
+    task.add_done_callback(finished)
+
+
+def _resume_template_analysis_jobs() -> None:
+    try:
+        store = _template_analysis_store()
+        for job_id in store.recover_interrupted():
+            _schedule_template_analysis_job(job_id)
+    except Exception as exc:
+        _TEMPLATE_ANALYSIS_LOG.exception("Could not scan or resume interrupted reference-analysis jobs")
+
+
+@app.post("/api/template-analysis/jobs", status_code=202)
+async def create_template_analysis_job(
+    request: Request,
+    video: UploadFile = File(...),
+    name: Optional[str] = Form(None),
+    category: Optional[str] = Form(None),
+    rights_confirmed: bool = Form(False),
+    gemini_consent: bool = Form(False),
+):
+    """Queue reference-video analysis without coupling it to /api/process."""
+    diagnostic_id = uuid.uuid4().hex[:12]
+    staged = None
+    stage = "request_validation"
+    try:
+        _assert_data_storage_available()
+        _reference_templates_local_only()
+        if not rights_confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail="Confirm that you own this reference video or have permission to analyze it.",
+            )
+
+        original_name = os.path.basename(video.filename or "reference.mp4")
+        suffix = os.path.splitext(original_name)[1].lower()
+        if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Upload an MP4, MOV, MKV, WebM, M4V, or AVI reference video.",
+            )
+
+        api_key = None
+        if gemini_consent:
+            stage = "gemini_key_resolution"
+            request_headers = getattr(request, "headers", {})
+            header_key_present = bool(request_headers.get("X-Gemini-Key"))
+            environment_key_present = bool(os.environ.get("GEMINI_API_KEY"))
+            api_key = await resolve_gemini(request)
+            key_source = (
+                "request_header" if header_key_present and api_key
+                else "environment" if environment_key_present and api_key
+                else "missing"
+            )
+            _TEMPLATE_ANALYSIS_LOG.info(
+                "Template analysis Gemini credential resolution: diagnostic_id=%s header_present=%s environment_present=%s resolved=%s source=%s",
+                diagnostic_id, header_key_present, environment_key_present,
+                bool(api_key), key_source,
+            )
+            if not api_key:
+                _TEMPLATE_ANALYSIS_LOG.warning(
+                    "Template analysis requested Gemini without a resolved key: diagnostic_id=%s",
+                    diagnostic_id,
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Gemini visual analysis is enabled, but Clippy did not receive a Gemini API key. "
+                        "Save the key in Settings and retry. "
+                        f"(diagnostic ID: {diagnostic_id})"
+                    ),
+                )
+
+        stage = "template_analysis_storage"
+        store = _template_analysis_store()
+        staged = store.new_upload_path(suffix)
+        size = 0
+        limit = MAX_FILE_SIZE_MB * 1024 * 1024
+        stage = "reference_upload"
+        with staged.open("xb") as output:
+            while chunk := await video.read(1024 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Reference video exceeds the {MAX_FILE_SIZE_MB} MB upload limit.",
+                    )
+                output.write(chunk)
+        if size <= 0:
+            raise HTTPException(status_code=400, detail="The reference video is empty.")
+
+        stage = "job_creation"
+        try:
+            job = store.create(
+                staged,
+                original_filename=original_name,
+                name=name or "",
+                category=category or "Uncategorized",
+                gemini_consent=gemini_consent,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        stage = "job_scheduling"
+        _schedule_template_analysis_job(job["id"], api_key)
+        _TEMPLATE_ANALYSIS_LOG.info(
+            "Reference-analysis job queued: diagnostic_id=%s job_id=%s size_bytes=%s gemini_consent=%s",
+            diagnostic_id, job["id"], size, bool(gemini_consent),
+        )
+        return {"job": _public_template_analysis_job(store, job)}
+    except HTTPException:
+        raise
+    except Exception:
+        _TEMPLATE_ANALYSIS_LOG.exception(
+            "Reference-analysis upload failed: diagnostic_id=%s stage=%s",
+            diagnostic_id, stage,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Could not start reference analysis. Check Clippy's backend.log "
+                f"(diagnostic ID: {diagnostic_id})."
+            ),
+        ) from None
+    finally:
+        if staged is not None:
+            try:
+                staged.unlink(missing_ok=True)
+            except OSError:
+                _TEMPLATE_ANALYSIS_LOG.warning(
+                    "Could not remove staged reference upload: diagnostic_id=%s",
+                    diagnostic_id,
+                    exc_info=True,
+                )
+        await video.close()
+
+
+@app.get("/api/template-analysis/jobs")
+async def list_template_analysis_jobs():
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    diagnostic_id = uuid.uuid4().hex[:12]
+    try:
+        store = _template_analysis_store()
+        return {"jobs": [_public_template_analysis_job(store, job) for job in store.list()]}
+    except Exception:
+        _TEMPLATE_ANALYSIS_LOG.exception(
+            "Could not list reference-analysis jobs: diagnostic_id=%s", diagnostic_id
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Could not load reference analyses. Check Clippy's backend.log "
+                f"(diagnostic ID: {diagnostic_id})."
+            ),
+        ) from None
+
+
+@app.get("/api/template-analysis/jobs/{job_id}")
+async def get_template_analysis_job(job_id: str):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    store = _template_analysis_store()
+    try:
+        job = await asyncio.to_thread(store.get, job_id)
+        return {"job": await asyncio.to_thread(_public_template_analysis_job, store, job, include_report=True)}
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Template analysis job not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+class TemplateAnalysisReviewRequest(BaseModel):
+    class Config:
+        extra = "forbid"
+
+    target_type: str
+    target_id: str
+    decision: str
+    note: Optional[str] = None
+    correction: Optional[Dict[str, Any]] = None
+
+
+@app.patch("/api/template-analysis/jobs/{job_id}/review")
+async def update_template_analysis_review(
+    job_id: str,
+    update: TemplateAnalysisReviewRequest,
+):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.reviews import ReviewDecisionRequest, apply_review_decision
+
+    store = _template_analysis_store()
+    try:
+        request = ReviewDecisionRequest.model_validate(update.model_dump(exclude_unset=True))
+        review = apply_review_decision(store, job_id, request)
+        _TEMPLATE_ANALYSIS_LOG.info("Reference finding reviewed: job_id=%s target_type=%s target_id=%s decision=%s", job_id, request.target_type, request.target_id, request.decision)
+        return {"review": review}
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Template analysis job not found.")
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+
+
+
+class TemplateAnalysisLayoutRequest(BaseModel):
+    composition_id: str = Field(min_length=1, max_length=80)
+
+
+@app.patch("/api/template-analysis/jobs/{job_id}/layout")
+async def choose_template_analysis_layout(job_id: str, request: TemplateAnalysisLayoutRequest):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    try:
+        return {"review": _template_analysis_store().choose_composition(job_id, request.composition_id)}
+    except (FileNotFoundError, KeyError):
+        raise HTTPException(status_code=404, detail="The requested analysis or layout was not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+class TemplateCatalogLayoutRequest(BaseModel):
+    layout: dict | None
+
+
+_FONT_MODEL_LOCK = asyncio.Lock()
+
+
+def _font_classifier_dir():
+    from clippy_local_models import models_root
+    return models_root() / 'font-classifier'
+
+
+class TemplateFontLabelRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=120)
+
+
+@app.post('/api/template-analysis/font-label')
+async def resolve_template_font_label(request: TemplateFontLabelRequest):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.adapters.google_fonts import resolve_model_label
+    result = await asyncio.to_thread(resolve_model_label, request.label)
+    if not result:
+        raise HTTPException(status_code=404, detail='No verified downloadable font matched this label.')
+    return result
+
+
+@app.get('/api/template-analysis/font-model')
+async def template_font_model_status():
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.font_classifier import model_status
+    return await asyncio.to_thread(model_status, _font_classifier_dir())
+
+
+@app.post('/api/template-analysis/font-model')
+async def install_template_font_model():
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.font_classifier import install_model
+    try:
+        async with _FONT_MODEL_LOCK:
+            return await asyncio.to_thread(install_model, _font_classifier_dir())
+    except Exception:
+        _TEMPLATE_ANALYSIS_LOG.exception('Font classifier download failed')
+        raise HTTPException(status_code=502, detail='Could not download or verify the font analyzer. Check the connection and try again.') from None
+
+
+@app.post('/api/template-analysis/jobs/{job_id}/fonts/{region_id}')
+async def analyze_template_font(job_id: str, region_id: str):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.font_classifier import find_fonts
+    store = _template_analysis_store()
+    try:
+        store.get(job_id)
+        report = store.get_report(job_id) or {}
+        regions = (report.get('ai_report') or {}).get('text_regions') or []
+        region = next((item for item in regions if item.get('id') == region_id), None)
+        if not region or not region.get('evidence'):
+            raise HTTPException(status_code=404, detail='Text finding or evidence not found.')
+        evidence = store.evidence_path(job_id, region['evidence'][0]['asset_id'])
+        async with _FONT_MODEL_LOCK:
+            matches = await asyncio.to_thread(find_fonts, evidence, region['box'], _font_classifier_dir())
+        return {'suggestions': [{'label': item['label']} for item in matches]}
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail='Analysis, evidence, or font analyzer model is unavailable.') from None
+    except ValueError:
+        raise HTTPException(status_code=422, detail='The text region could not be analyzed.') from None
+
+
+@app.patch("/api/template-analysis/jobs/{job_id}/catalog-layout")
+async def choose_template_catalog_layout(job_id: str, request: TemplateCatalogLayoutRequest):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    try:
+        return {"review": _template_analysis_store().choose_catalog_layout(job_id, request.layout)}
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Template analysis job not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+class TemplateAnalysisDraftRequest(BaseModel):
+    class Config:
+        extra = "forbid"
+
+    name: Optional[str] = Field(default=None, max_length=120)
+    description: str = Field(default="", max_length=2000)
+    category: Optional[str] = Field(default=None, max_length=80)
+    tags: List[str] = Field(default_factory=list, max_length=40)
+
+
+@app.post("/api/template-analysis/jobs/{job_id}/draft-template", status_code=201)
+async def save_template_analysis_draft(job_id: str, request: TemplateAnalysisDraftRequest):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.reference_drafts import ReferenceDraftError, save_reviewed_reference_template
+
+    analysis_store = _template_analysis_store()
+    template_storage = _template_system_storage()
+    try:
+        document = await asyncio.to_thread(
+            save_reviewed_reference_template,
+            analysis_store,
+            template_storage,
+            job_id,
+            name=request.name,
+            description=request.description,
+            category=request.category,
+            tags=request.tags,
+        )
+        _TEMPLATE_ANALYSIS_LOG.info("Reviewed reference template draft created: job_id=%s template_id=%s revision=%s", job_id, document.id, document.revision)
+        return {"template": _public_template_system_document(document, template_storage)}
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Template analysis job not found.")
+    except ReferenceDraftError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/template-library/templates")
+async def list_template_system_documents():
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    diagnostic_id = uuid.uuid4().hex[:12]
+    try:
+        storage = _template_system_storage()
+
+        def list_saved_templates():
+            return [_public_template_system_document(item, storage) for item in storage.list()]
+
+        return {"templates": await asyncio.to_thread(list_saved_templates)}
+    except Exception:
+        _TEMPLATE_ANALYSIS_LOG.exception(
+            "Could not read local template library: diagnostic_id=%s", diagnostic_id
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Could not read local template library. Check Clippy's backend.log "
+                f"(diagnostic ID: {diagnostic_id})."
+            ),
+        ) from None
+
+
+@app.delete("/api/template-library/templates/{template_id}")
+async def delete_template_system_document(template_id: str, revision: int = Query(ge=1)):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.storage import (
+        TemplateIntegrityError, TemplateNotFound, TemplateRevisionConflict,
+    )
+
+    try:
+        await asyncio.to_thread(
+            _template_system_storage().delete, template_id, expected_revision=revision
+        )
+    except TemplateNotFound:
+        raise HTTPException(status_code=404, detail="Template not found.") from None
+    except TemplateRevisionConflict:
+        raise HTTPException(
+            status_code=409, detail="This template changed. Review the updated template before deleting it."
+        ) from None
+    except TemplateIntegrityError:
+        raise HTTPException(status_code=409, detail="Clippy could not safely delete this template.") from None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid template ID.") from None
+    except OSError:
+        _TEMPLATE_ANALYSIS_LOG.exception("Could not delete local template: template_id=%s", template_id)
+        raise HTTPException(status_code=500, detail="Could not delete the template from local storage.") from None
+
+    return {"deleted": True}
+
+
+@app.post("/api/template-analysis/jobs/{job_id}/retry-ai", status_code=202)
+async def retry_template_analysis_ai(job_id: str, request: Request):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    api_key = await resolve_gemini(request)
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Save your Gemini API key in Settings before retrying.")
+    active = _TEMPLATE_ANALYSIS_TASKS.get(job_id)
+    if active is not None and not active.done():
+        raise HTTPException(status_code=409, detail="This analysis is already running.")
+    store = _template_analysis_store()
+    try:
+        job = store.queue_ai_retry(job_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Template analysis job not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _schedule_template_analysis_job(job_id, api_key)
+    return {"job": _public_template_analysis_job(store, job, include_report=True)}
+
+
+@app.post("/api/template-analysis/jobs/{job_id}/cancel")
+async def cancel_template_analysis_job(job_id: str):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    store = _template_analysis_store()
+    try:
+        job = store.request_cancel(job_id)
+        return {"job": _public_template_analysis_job(store, job)}
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Template analysis job not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.delete("/api/template-analysis/jobs/{job_id}")
+async def delete_template_analysis_job(job_id: str):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    active_task = _TEMPLATE_ANALYSIS_TASKS.get(job_id)
+    if active_task is not None and not active_task.done():
+        raise HTTPException(
+            status_code=409,
+            detail="This analysis is still running. Cancel it and wait for it to finish before deleting it.",
+        )
+    store = _template_analysis_store()
+    try:
+        await asyncio.to_thread(store.delete, job_id)
+        _TEMPLATE_ANALYSIS_LOG.info("Reference-analysis job deleted: job_id=%s", job_id)
+        return {"deleted": job_id}
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Template analysis job not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/template-analysis/jobs/{job_id}/source")
+async def get_template_analysis_source(job_id: str):
+    """Serve the original reference uploaded for this analysis job."""
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    store = _template_analysis_store()
+    try:
+        path = store.source_path(job_id)
+        suffix = path.suffix.lower()
+        media_type = {
+            ".mp4": "video/mp4",
+            ".mov": "video/quicktime",
+            ".mkv": "video/x-matroska",
+            ".webm": "video/webm",
+            ".m4v": "video/mp4",
+            ".avi": "video/x-msvideo",
+        }.get(suffix, "application/octet-stream")
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Reference source video not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return FileResponse(path, media_type=media_type)
+
+
+@app.get("/api/template-analysis/jobs/{job_id}/evidence/{asset_id}")
+async def get_template_analysis_evidence(job_id: str, asset_id: str):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    store = _template_analysis_store()
+    try:
+        path = store.evidence_path(job_id, asset_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Reference evidence frame not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return FileResponse(path, media_type="image/png")
+
+
+
+# --------------------------------------------------------------------------- #
+
+
 # Reference-derived templates
 #
 # This is intentionally self-host only for now. Cloud needs an owned storage
@@ -3255,6 +4026,8 @@ async def process_endpoint(
     max_minutes: Optional[str] = Form(None),
     caption_spec: Optional[str] = Form(None),
     hook_spec: Optional[str] = Form(None),
+    template_id: Optional[str] = Form(None),
+    template_revision: Optional[str] = Form(None),
 ):
     _assert_data_storage_available()
     ack_flag = str(acknowledged).lower() in ("1", "true", "yes")
@@ -3291,6 +4064,23 @@ async def process_endpoint(
         max_minutes = body.get("max_minutes")
         caption_spec = body.get("caption_spec")
         hook_spec = body.get("hook_spec")
+        template_id = body.get("template_id")
+        template_revision = body.get("template_revision")
+
+    if template_id is not None or template_revision is not None:
+        _reference_templates_local_only()
+        if (not isinstance(template_id, str) or not isinstance(template_revision, (str, int))
+                or isinstance(template_revision, bool) or not str(template_revision).isdigit()
+                or int(template_revision) < 1):
+            raise HTTPException(status_code=400, detail="Select a template and its revision.")
+        template_revision = int(template_revision)
+        from template_system.storage import TemplateNotFound
+        try:
+            selected_template = await asyncio.to_thread(_template_system_storage().get, template_id)
+        except (TemplateNotFound, ValueError):
+            raise HTTPException(status_code=404, detail="Template not found.") from None
+        if selected_template.revision != template_revision:
+            raise HTTPException(status_code=409, detail="The template changed; select it again.")
 
     # Community Highlights is a local desktop-only source until its managed-cloud
     # credential and media ownership model is deliberately designed.
@@ -3413,7 +4203,22 @@ async def process_endpoint(
     # running this server. Every job then dies on `import cv2`. The quality
     # probe above already gets this right.
     cmd = [sys.executable, "-u", "main.py"] # -u for unbuffered
+    if template_id is not None:
+        from template_system.generation import snapshot_template
+        try:
+            await asyncio.to_thread(snapshot_template, _template_system_storage(), template_id,
+                                    template_revision, Path(job_output_dir))
+        except ValueError as error:
+            shutil.rmtree(job_output_dir, ignore_errors=True)
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except Exception:
+            shutil.rmtree(job_output_dir, ignore_errors=True)
+            raise
+        cmd.extend(["--template-id", template_id])
     env = child_env()
+    if env.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in {"1", "true", "yes"}:
+        from clippy_local_models import whisper_hardware_acceleration
+        env["CLIPPY_WHISPER_GPU"] = "1" if whisper_hardware_acceleration() else "0"
     if not paid_allowed:
         # Daily paid-proxy budget hit: this job runs on the free routes only.
         env.pop("PROXY_URL", None)
@@ -3788,6 +4593,7 @@ async def process_endpoint(
         source_cap_minutes=source_cap, skip_statics=skip_statics,
         via_api_key=jobs[job_id]['via_api_key'],
         community_candidate_id=community_candidate_id,
+        whisper_gpu=env.get('CLIPPY_WHISPER_GPU'),
     )
     if community_candidate_claimed:
         if not manifest_written:
@@ -4622,6 +5428,7 @@ class SubtitleRequest(BaseModel):
     # keeps the generator's defaults, which is what old clients send.
     max_chars: Optional[int] = None
     max_duration: Optional[float] = None
+    margin_v: Optional[int] = None
     # Named look (subtitles.CAPTION_PRESETS); any field sent explicitly
     # alongside it overrides that field of the preset.
     preset: Optional[str] = None
@@ -4630,6 +5437,36 @@ class SubtitleRequest(BaseModel):
     # instead of regenerating from the stored transcript — without this, text
     # edits in the modal were silently discarded on the server render path.
     words: Optional[List[CaptionWordIn]] = None
+
+
+@app.get("/api/clip/{job_id}/{clip_index}/template-font")
+async def get_clip_template_font(job_id: str, clip_index: int, request: Request):
+    """Serve only the verified caption font attached to this job's template."""
+    if job_id not in jobs:
+        raise HTTPException(status_code=404, detail="Job not found")
+    await _assert_job_owner(request, jobs[job_id])
+    output_dir = Path(OUTPUT_DIR) / job_id
+    metadata_files = sorted(output_dir.glob('*_metadata.json'))
+    if not metadata_files:
+        raise HTTPException(status_code=404, detail="Clip metadata not found")
+    with metadata_files[0].open(encoding='utf-8') as handle:
+        clips = json.load(handle).get('shorts', [])
+    if clip_index < 0 or clip_index >= len(clips):
+        raise HTTPException(status_code=404, detail="Clip not found")
+    application = clips[clip_index].get('template_application') or {}
+    caption = (application.get('resolved_recipe') or {}).get('captions') or {}
+    asset_id = caption.get('font_asset_id')
+    root = output_dir / 'templates'
+    if not asset_id or not root.is_dir():
+        raise HTTPException(status_code=404, detail="Template caption font not found")
+    from template_system.storage import LocalTemplateStorage, TemplateNotFound
+    try:
+        asset, path = LocalTemplateStorage(root).get_asset(application.get('template_id'), asset_id)
+    except (TemplateNotFound, FileNotFoundError, ValueError):
+        raise HTTPException(status_code=404, detail="Template caption font not found") from None
+    if not asset.media_type.startswith('font/'):
+        raise HTTPException(status_code=404, detail="Template caption font not found")
+    return FileResponse(str(path), media_type=asset.media_type)
 
 
 @app.get("/api/clip/{job_id}/{clip_index}/transcript")
@@ -4941,6 +5778,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                     if req.reapply_captions else None)
 
     def run_recut():
+        template_options = _template_recut_options(clip, output_dir, v_transcript, total, reframe=not fast)
         if fast:
             return recut.perform_recut(
                 input_path=canonical_path,
@@ -4948,7 +5786,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                     segments, canonical_range['start'], canonical_range['end']),
                 output_dir=output_dir, clean_name=clean_name,
                 reframe=False, captions_transcript=v_transcript,
-                captioner=_recut_captioner(clip))
+                captioner=_recut_captioner(clip), **template_options)
         return recut.perform_recut(
             input_path=source_path, segments=segments,
             output_dir=output_dir, clean_name=clean_name,
@@ -4958,7 +5796,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
             captioner=_recut_captioner(clip),
             # Trim the source's own subtitles only when ours go back on.
             subtitle_band=(data.get('source_subtitle_band')
-                           if v_transcript else None))
+                           if v_transcript else None), **template_options)
 
     try:
         loop = asyncio.get_event_loop()
@@ -4982,6 +5820,10 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                    # path, which never reframes): captions follow them.
                    'layout_ranges': layout_ranges.read(
                        os.path.join(output_dir, _clean_recut_name))}
+        if not fast and clip.get('template_application'):
+            updates['template_application'] = _recut_template_application(
+                clip, output_dir, updates['layout_ranges'], data.get('output_format', 'auto'),
+                manual=force_strategy is not None)
         # Per-scene manual framing is keyed by scene indices of a specific cut;
         # this render neither applied it nor can it survive a changed cut, so
         # clear it rather than let /scenes serve stale overrides against the
@@ -5545,6 +6387,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
     clean_name = f"{base_name}_clip_{req.clip_index + 1}.mp4"
 
     def run():
+        template_options = _template_recut_options(clip, output_dir, v_transcript, total, reframe=True)
         return recut.perform_recut(
             input_path=source_path, segments=segments,
             output_dir=output_dir, clean_name=clean_name,
@@ -5555,7 +6398,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
             captioner=_recut_captioner(clip),
             # Trim the source's own subtitles only when ours go back on.
             subtitle_band=(data.get('source_subtitle_band')
-                           if v_transcript else None))
+                           if v_transcript else None), **template_options)
 
     try:
         loop = asyncio.get_event_loop()
@@ -5573,6 +6416,10 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
             'crop_overrides': {str(k): v for k, v in overrides.items()},
             'layout_ranges': layout_ranges.read(os.path.join(output_dir, _clean)),
         }
+        if clip.get('template_application'):
+            updates['template_application'] = _recut_template_application(
+                clip, output_dir, updates['layout_ranges'], data.get('output_format', 'auto'),
+                manual=force_strategy is not None or bool(overrides))
         clip.update(updates)
         data['shorts'] = clips
         with open(json_files[0], 'w') as f:
@@ -5951,7 +6798,8 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
             # recorded below is the look that was burned here.
             success = await asyncio.get_event_loop().run_in_executor(
                 None, _burn_caption_style, input_path, output_path, srt_path,
-                sub_transcript, sub_start, sub_end, caption_style, seam_ranges)
+                sub_transcript, sub_start, sub_end, caption_style, seam_ranges,
+                _template_caption_fonts_dir(clip_data, output_dir, req.font_name))
             if not success:
                 raise HTTPException(status_code=400, detail="No words found for this clip range.")
         
@@ -5969,7 +6817,13 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     # 3. Update Result and Metadata
     # Update InMemory Jobs
     if req.clip_index < len(job['result']['clips']):
-         job['result']['clips'][req.clip_index]['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+         mem_clip = job['result']['clips'][req.clip_index]
+         mem_clip['video_url'] = f"/videos/{req.job_id}/{output_filename}"
+         mem_clip['caption_style'] = caption_style
+         if caption_words:
+             mem_clip['caption_words'] = caption_words
+         else:
+             mem_clip.pop('caption_words', None)
     
     # Update Metadata on Disk (Persistence)
     try:
@@ -6180,7 +7034,7 @@ async def add_hook(req: HookRequest, request: Request):
     else:
         clip_data['auto_hook'] = {
             "text": req.text, "style": req.style, "font": req.font, "position": req.position,
-            "duration_seconds": req.duration_seconds,
+            "duration_seconds": req.duration_seconds, "size": req.size,
         }
 
     # Update Persistence (Same logic as subtitles)

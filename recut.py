@@ -267,7 +267,8 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
                   reframe=False, output_format="auto", watermark=False,
                   captions_transcript=None, force_strategy=None,
                   crop_overrides=None, runner=None, renderer=None,
-                  watermarker=None, captioner=None, subtitle_band=None):
+                  watermarker=None, captioner=None, subtitle_band=None,
+                  postprocessor=None, template_layout=None, template_background=None):
     """Render a recut clip. Returns (served_filename, clean_filename).
 
     - ``input_path``/``segments``: the file to cut from and the times ON THAT
@@ -308,9 +309,13 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
                 main_render = _main_attr("render_clip")
 
                 def render(i, o, f):
-                    return main_render(i, o, f, force_strategy=force_strategy,
-                                       crop_overrides=crop_overrides,
-                                       subtitle_band=subtitle_band)
+                    options = dict(force_strategy=force_strategy, crop_overrides=crop_overrides,
+                                   subtitle_band=subtitle_band)
+                    if template_layout is not None:
+                        options['template_layout'] = template_layout
+                    if template_background is not None:
+                        options['template_background'] = template_background
+                    return main_render(i, o, f, **options)
             if not render(work_path, out_path, output_format):
                 raise RuntimeError("reframe failed on the recut clip")
         else:
@@ -329,10 +334,11 @@ def perform_recut(*, input_path, segments, output_dir, clean_name,
             # Keep the one-argument hook contract used by main.py and callers.
             (watermarker or _main_attr("apply_watermark"))(out_path)
 
-        served_name = out_name
+        served_path = postprocessor(out_path) if postprocessor else out_path
+        served_name = os.path.basename(served_path)
         if captions_transcript and captions_transcript.get("segments"):
             caption = captioner or _main_attr("auto_caption_clip")
-            captioned = caption(out_path, captions_transcript,
+            captioned = caption(served_path, captions_transcript,
                                 0.0, total_duration(segments))
             if captioned:
                 served_name = os.path.basename(captioned)

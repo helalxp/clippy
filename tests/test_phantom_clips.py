@@ -37,6 +37,13 @@ def _write(job_dir, name, size=1024):
 class TestPhantomClips:
     """_clips_actually_rendered is the gate between 'promised' and 'delivered'."""
 
+    def test_template_failure_does_not_deliver_the_unstyled_intermediate(self, tmp_path):
+        _write(str(tmp_path), "MKG_clip_1.mp4")
+        failed = {**_clip("one"), "template_application_error": "render failed"}
+        kept, missing = app._clips_actually_rendered("job-template", str(tmp_path), "MKG", [failed])
+        assert kept == []
+        assert missing == 1
+
     def test_drops_clips_whose_file_was_never_written(self, tmp_path):
         job_dir = str(tmp_path)
         _write(job_dir, "MKG_clip_1.mp4")  # only clip 1 rendered

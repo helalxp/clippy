@@ -1,5 +1,6 @@
 """Tests for subtitle word merging, SRT generation and style sanitizing."""
 import subprocess
+import pytest
 from subtitles import (
     merge_continuation_words,
     generate_srt,
@@ -11,6 +12,12 @@ from subtitles import (
 
 def _w(text, start, end):
     return {"word": text, "start": start, "end": end}
+
+
+def test_custom_fonts_directory_rejects_filtergraph_quote_injection():
+    from subtitles import subtitles_filter
+    with pytest.raises(ValueError, match='font'):
+        subtitles_filter('captions.ass', fonts_dir="C:/unsafe'font")
 
 
 class TestMergeContinuationWords:

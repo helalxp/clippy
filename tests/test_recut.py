@@ -284,6 +284,28 @@ class TestPerformRecut:
         assert events == [("reframe", "vertical"), ("watermark",)]
         assert served == clean
 
+    def test_postprocessing_precedes_captions_and_keeps_clean_recut(self, tmp_path):
+        def add_hook(path):
+            output = os.path.join(os.path.dirname(path), "hooked_1_" + os.path.basename(path))
+            with open(output, "wb") as f:
+                f.write(b"hook")
+            return output
+
+        def add_captions(path, transcript, start, end):
+            output = os.path.join(os.path.dirname(path), "subtitled_1_" + os.path.basename(path))
+            with open(output, "wb") as f:
+                f.write(b"caption")
+            return output
+
+        served, clean = recut.perform_recut(
+            input_path="clip.mp4", segments=[_seg(0, 10)], output_dir=str(tmp_path),
+            clean_name="t_clip_1.mp4", runner=self._touching_runner,
+            captions_transcript={"segments": [{"words": []}]}, captioner=add_captions,
+            postprocessor=add_hook)
+        assert served == f"subtitled_1_hooked_1_{clean}"
+        assert os.path.isfile(tmp_path / clean)
+        assert os.path.isfile(tmp_path / ("hooked_1_" + clean))
+
     def test_source_render_trims_the_source_subtitle_band(self, tmp_path, monkeypatch):
         # A re-render from the source must trim the source's own burned-in
         # subtitles again, or they come back under our captions.

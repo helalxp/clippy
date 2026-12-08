@@ -6,8 +6,86 @@ from camera_inset import (
     nearest_corner,
     usable,
 )
+import shutil
+import subprocess
+import pytest
 
 HD = (1920, 1080)
+
+
+def test_inset_detection_looks_for_small_corner_face_before_largest_subject(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    import camera_inset
+    import cv2
+    import screencast_layout
+    class Capture:
+        def isOpened(self): return True
+        def get(self, key):
+            return {cv2.CAP_PROP_FRAME_COUNT: 3, cv2.CAP_PROP_FRAME_WIDTH: 400,
+                    cv2.CAP_PROP_FRAME_HEIGHT: 200}.get(key, 0)
+        def set(self, *args): pass
+        def read(self): return True, np.zeros((200, 400, 3), dtype=np.uint8)
+        def release(self): pass
+    monkeypatch.setattr(cv2, 'VideoCapture', lambda _: Capture())
+    monkeypatch.setattr(screencast_layout, 'detect_faces_full_res', lambda frame: [
+        {'box': [150, 20, 80, 80], 'score': 6400},
+        {'box': [5, 5, 40, 40], 'score': 1600}])
+    monkeypatch.setitem(sys.modules, 'main', SimpleNamespace(detect_person_yolo=lambda frame: None))
+    box = camera_inset.detect('clip.mp4', samples=3)
+    assert box is not None and box[0] == 0
+
+
+def test_corner_search_maps_crop_face_to_source_coordinates():
+    import numpy as np
+    from camera_inset import _corner_faces
+    frame = np.zeros((200, 400, 3), dtype=np.uint8)
+    def detect(crop):
+        return [{'box': [20, 10, 35, 35], 'score': 1225}]
+    faces = _corner_faces(frame, detect)
+    assert [20, 10, 35, 35] in [face['box'] for face in faces]
+    assert [260, 130, 35, 35] in [face['box'] for face in faces]
+
+
+def test_inset_border_refines_small_face_to_stable_panel():
+    import numpy as np
+    from camera_inset import _refine_inset_border
+    frames = []
+    for color in (70, 80, 90):
+        frame = np.full((200, 400, 3), 200, dtype=np.uint8)
+        frame[:60, :100] = color
+        frames.append(frame)
+    assert _refine_inset_border(frames, (0, 0, 40, 30), 400, 200) == (0, 0, 100, 60)
+
+
+def test_inset_border_detects_panel_amid_noisy_gameplay():
+    import numpy as np
+    from camera_inset import _refine_inset_border
+    rng = np.random.default_rng(7)
+    frames = [np.clip(rng.normal(100, 15, (200, 400, 3)), 0, 255).astype('uint8') for _ in range(7)]
+    for frame in frames:
+        frame[:60, :100] = np.clip(frame[:60, :100].astype('int16') + 55, 0, 255)
+    assert _refine_inset_border(frames, (0, 0, 40, 30), 400, 200) == (0, 0, 100, 60)
+
+
+def test_scene_presence_checks_the_candidate_panel_for_small_faces(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    import cv2
+    import screencast_layout
+    from camera_inset import present_in_scene
+    class Capture:
+        def isOpened(self): return True
+        def set(self, *args): pass
+        def read(self): return True, np.zeros((200, 400, 3), dtype=np.uint8)
+        def release(self): pass
+    monkeypatch.setattr(cv2, 'VideoCapture', lambda _: Capture())
+    monkeypatch.setattr(screencast_layout, 'detect_faces_full_res', lambda frame:
+                        [] if frame.shape[1] == 400 else [{'box': [20, 20, 30, 30], 'score': 900}])
+    monkeypatch.setitem(sys.modules, 'main', SimpleNamespace(detect_person_yolo=lambda frame: None))
+    assert present_in_scene('clip.mp4', (0, 0, 100, 80), 0, 30)
 
 
 class TestNearestCorner:
@@ -76,7 +154,96 @@ class TestUsable:
         assert usable((1500, 850, 350, 200), 1080)
 
 
+def test_webcam_confirmation_rejects_uncertain_or_low_confidence_answers():
+    from camera_inset import parse_webcam_confirmation
+    assert parse_webcam_confirmation('{"webcam": "yes", "confidence": 0.95}') is True
+    assert parse_webcam_confirmation('{"webcam": "no", "confidence": 0.95}') is False
+    assert parse_webcam_confirmation('{"webcam": "yes", "confidence": 0.5}') is None
+    assert parse_webcam_confirmation('{"webcam": "uncertain", "confidence": 0.95}') is None
+    assert parse_webcam_confirmation('not json') is None
+
+
+@pytest.mark.parametrize('verdict,expected', [
+    ('{"webcam":"yes","confidence":0.95}', True),
+    ('{"webcam":"no","confidence":0.95}', False),
+    ('{"webcam":"uncertain","confidence":0.95}', None),
+])
+def test_webcam_verifier_focuses_on_candidate_and_retains_guard(monkeypatch, verdict, expected):
+    import sys
+    import types as pytypes
+    import numpy as np
+    import cv2
+    genai = pytest.importorskip('google.genai')
+    import camera_inset
+
+    class Capture:
+        def __init__(self, _path): pass
+        def get(self, _prop): return 100
+        def set(self, *_args): pass
+        def read(self): return True, np.zeros((100, 200, 3), dtype=np.uint8)
+        def release(self): pass
+
+    calls = []
+    class Models:
+        def generate_content(self, **kwargs):
+            calls.append(kwargs)
+            return pytypes.SimpleNamespace(text=verdict)
+
+    monkeypatch.setenv('GEMINI_API_KEY', 'test-only')
+    monkeypatch.setattr(cv2, 'VideoCapture', Capture)
+    monkeypatch.setattr(genai, 'Client', lambda **kwargs: pytypes.SimpleNamespace(models=Models()))
+    monkeypatch.setitem(sys.modules, 'gemini_worker', pytypes.SimpleNamespace(raise_if_blocked=lambda _r: None))
+    assert camera_inset.confirm_webcam('fixture.mp4', (0, 0, 50, 50)) is expected
+    content = calls[0]['contents']
+    assert 'Judge only the candidate close-up' in content[0]
+    assert content[1] == 'Candidate close-up:'
+    assert content[3] == 'Full frame for context:'
+
+
 class TestInsetFiltergraph:
+    def test_reference_solid_background_is_used_for_camera_layout(self):
+        graph = inset_filtergraph(1920, 1080, 1080, 1920, (1500, 880, 356, 200),
+                                  template_background={"mode": "solid", "color": "#123456"})
+        assert "drawbox=color=0x123456" in graph
+
+    @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg is required")
+    def test_reference_camera_above_gameplay_renders_the_expected_regions(self, tmp_path):
+        source = tmp_path / "gameplay.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "color=red:s=320x180:r=24:d=1,drawbox=x=240:y=0:w=80:h=60:color=blue:t=fill",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)], check=True)
+        graph = inset_filtergraph(320, 180, 180, 320, (240, 0, 80, 60),
+                                  camera_ratio=0.4, camera_on_top=True)
+        frame = subprocess.run(["ffmpeg", "-v", "error", "-i", str(source),
+                                "-filter_complex", graph, "-map", "[v]", "-frames:v", "1",
+                                "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                               check=True, capture_output=True).stdout
+        pixel = lambda x, y: frame[(y * 180 + x) * 3:(y * 180 + x + 1) * 3]
+        camera = pixel(90, 80)
+        screen = pixel(30, 200)
+        assert camera[2] > camera[0] * 2
+        assert screen[0] > screen[2] * 2
+
+    def test_camera_can_be_placed_above_screen_for_a_reference_layout(self):
+        graph = inset_filtergraph(1920, 1080, 1080, 1920, (1500, 880, 356, 200),
+                                  camera_on_top=True)
+        assert "[bg][cam]overlay=x=0:y=353[withcamera]" in graph
+        assert "[withcamera][screen]overlay=x=0:y=959" in graph
+
+    def test_explicit_reference_camera_ratio_can_fill_half_the_canvas(self):
+        graph = inset_filtergraph(1920, 1080, 1080, 1920, (1500, 880, 356, 200),
+                                  camera_ratio=0.5, camera_on_top=True)
+        cam = graph.split("[ca]")[-1].split("[cam]")[0]
+        assert "crop=w=356:h=200:x=1500:y=880" in cam
+        assert "scale=1080:606" in cam
+
+    def test_large_reference_camera_does_not_stretch_gameplay(self):
+        graph = inset_filtergraph(1920, 1080, 1080, 1920, (1500, 880, 356, 200),
+                                  camera_ratio=0.75, camera_on_top=True)
+        screen = graph.split("[sa]")[-1].split("[screen]")[0]
+        width, height = (int(v) for v in screen.split("scale=")[1].split(":")[:2])
+        assert abs(width / height - 1920 / 1080) < 0.01
+
     def test_graph_places_screen_and_camera(self):
         graph = inset_filtergraph(1920, 1080, 1080, 1920, (1500, 880, 350, 200))
         assert "split=3" in graph
@@ -118,3 +285,12 @@ class TestInsetFiltergraph:
         cam = graph.split("[ca]")[-1].split("[cam]")[0]
         for key in ("w=", "h=", "x=", "y="):
             assert int(cam.split(key)[1].split(":")[0].split(",")[0]) % 2 == 0
+
+
+def test_explicit_camera_ratio_places_seam_at_requested_position():
+    import camera_inset
+    top = camera_inset.inset_filtergraph(320, 180, 180, 320, (240, 0, 80, 60), camera_ratio=0.2, camera_on_top=True)
+    bottom = camera_inset.inset_filtergraph(320, 180, 180, 320, (240, 0, 80, 60), camera_ratio=0.2, camera_on_top=False)
+    assert "crop=w=80:h=60:x=240:y=0,scale=84:64[cam]" in top
+    assert "[bg][cam]overlay=x=48:y=0" in top
+    assert "[bg][cam]overlay=x=48:y=256" in bottom

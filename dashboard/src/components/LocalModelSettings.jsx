@@ -25,6 +25,7 @@ export default function LocalModelSettings() {
   const [modelSize, setModelSize] = useState('small');
   const [modelPath, setModelPath] = useState('');
   const [busy, setBusy] = useState(false);
+  const [savingHardware, setSavingHardware] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
@@ -45,6 +46,23 @@ export default function LocalModelSettings() {
   useEffect(() => {
     refresh().catch((err) => setError(err.detail || err.message || 'Could not load local model settings.'));
   }, [refresh]);
+
+  async function saveHardware(enabled) {
+    setSavingHardware(true);
+    setError('');
+    try {
+      const result = await apiJson('/api/local-models/whisper/hardware', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hardware_acceleration: enabled }),
+      });
+      setData((previous) => ({ ...previous, hardware_acceleration: result.hardware_acceleration }));
+    } catch (err) {
+      setError(err.detail || err.message || 'Could not save Whisper hardware settings.');
+    } finally {
+      setSavingHardware(false);
+    }
+  }
 
   const downloadTasks = Object.values(data?.downloads || {}).sort(
     (a, b) => taskTimestamp(b) - taskTimestamp(a),
@@ -227,6 +245,23 @@ export default function LocalModelSettings() {
               a compatible faster-whisper model folder. Your saved choice is remembered.
             </p>
           </div>
+        </div>
+
+        <div className="rounded-input border border-rule bg-paper2 p-3 space-y-2">
+          <label className="flex items-center gap-2 text-sm text-ink">
+            <input type="checkbox"
+              checked={data?.hardware_acceleration === true}
+              disabled={!data || savingHardware || data.device_override}
+              aria-describedby="clippy-whisper-hardware-description"
+              onChange={(event) => saveHardware(event.target.checked)}
+            />
+            Use GPU for Whisper
+          </label>
+          <p id="clippy-whisper-hardware-description" className="text-xs text-muted">
+            {data?.device_override
+              ? 'A Whisper device override is active. Remove it to use this setting.'
+              : 'New jobs use a supported NVIDIA GPU when enabled, or retry on CPU if GPU transcription is unavailable.'}
+          </p>
         </div>
 
         <div className="rounded-input border border-rule bg-paper2 p-3 space-y-2">

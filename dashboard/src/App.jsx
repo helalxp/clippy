@@ -924,6 +924,8 @@ function App() {
         max_minutes: data.maxMinutes || null,
         caption_spec: data.captionSpec || null,
         hook_spec: data.hookSpec || null,
+        template_id: data.template?.id || null,
+        template_revision: data.template?.revision ?? null,
       };
 
       if (data.type === 'url' && !data.customWatermark) {

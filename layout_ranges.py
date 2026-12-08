@@ -24,17 +24,30 @@ def sidecar_path(video_path):
     return video_path + SIDECAR_SUFFIX
 
 
-def write(video_path, ranges):
+def write(video_path, ranges, *, diagnostics=None):
     """``ranges``: iterable of (start_s, end_s, strategy). Best effort: a
     failure here must never fail a render that already succeeded."""
     payload = [{"start": round(float(s), 3), "end": round(float(e), 3),
                 "layout": str(layout).lower()} for s, e, layout in ranges]
     try:
         with open(sidecar_path(video_path), "w") as f:
-            json.dump({"ranges": payload}, f)
+            data = {"ranges": payload}
+            if diagnostics:
+                data["camera_diagnostics"] = diagnostics
+            json.dump(data, f)
     except OSError:
         pass
     return payload
+
+
+def read_camera_diagnostics(video_path):
+    """Return camera decision details when supplied by the template renderer."""
+    try:
+        with open(sidecar_path(video_path)) as f:
+            data = json.load(f).get("camera_diagnostics")
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
 
 
 def read(video_path):

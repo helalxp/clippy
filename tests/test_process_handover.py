@@ -103,6 +103,32 @@ def test_handover_links_source_and_transcript(dirs, session):
     assert job["attestation"]["source"] == "thumbnail_session"
 
 
+def test_handover_snapshots_selected_template_for_worker(dirs, session, monkeypatch, tmp_path):
+    from template_system.models import TemplateDocument
+    from template_system.storage import LocalTemplateStorage
+    library = LocalTemplateStorage(tmp_path / "template-library")
+    library.create(TemplateDocument(id="tpl_generation01", name="Selected"))
+    monkeypatch.setattr(app_module, "_template_system_storage", lambda: library)
+    resp = _post_process({"thumbnail_session_id": "sess1", "acknowledged": True,
+                          "template_id": "tpl_generation01", "template_revision": 1})
+    job_id, job = _submitted_job(resp)
+    cmd = job["cmd"]
+    assert cmd[cmd.index("--template-id") + 1] == "tpl_generation01"
+    snapshot = LocalTemplateStorage(dirs[0] / job_id / "templates")
+    assert snapshot.get("tpl_generation01").name == "Selected"
+
+
+def test_handover_rejects_stale_template_revision(dirs, session, monkeypatch, tmp_path):
+    from template_system.models import TemplateDocument
+    from template_system.storage import LocalTemplateStorage
+    library = LocalTemplateStorage(tmp_path / "template-library")
+    library.create(TemplateDocument(id="tpl_generation02", name="Changed", revision=2))
+    monkeypatch.setattr(app_module, "_template_system_storage", lambda: library)
+    resp = _post_process({"thumbnail_session_id": "sess1", "acknowledged": True,
+                          "template_id": "tpl_generation02", "template_revision": 1})
+    assert resp.status_code == 409
+
+
 def test_handover_without_ready_transcript_still_processes(dirs, session):
     session["transcript_ready"] = False
     session["transcript"] = None

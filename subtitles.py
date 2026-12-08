@@ -42,9 +42,16 @@ def get_whisper_config():
             # A missing user-selected local model must be surfaced, never
             # silently replaced with the default model.
             model_size = whisper_model_argument()
+    device = os.environ.get("WHISPER_DEVICE")
+    if not device:
+        gpu = os.environ.get("CLIPPY_WHISPER_GPU")
+        if desktop_mode and gpu not in {"0", "1"}:
+            from clippy_local_models import whisper_hardware_acceleration
+            gpu = "1" if whisper_hardware_acceleration() else "0"
+        device = "cuda" if desktop_mode and gpu == "1" else "cpu"
     return {
         "model_size": model_size,
-        "device": os.environ.get("WHISPER_DEVICE", "cpu"),
+        "device": device,
         "compute_type": os.environ.get("WHISPER_COMPUTE", "int8"),
     }
 
@@ -376,7 +383,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
                  highlight_color="#FFD700", bg_color="#000000", bg_opacity=0.0,
                  effect="none", base_opacity=1.0, uppercase=False,
                  margin_v=SAFE_MARGIN_V, split_ranges=None,
-                 reveal=False, shadow=0):
+                 reveal=False, shadow=0, anchor=None, canvas_aspect=None):
     """
     Generates a karaoke-style ASS file: each block is shown like the SRT path,
     but the currently spoken word is rendered in highlight_color (modern
@@ -419,7 +426,12 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
     seam_ranges = [(float(a), float(b)) for a, b in (split_ranges or [])]
 
     def seam_prefix(t):
+        if anchor is not None:
+            x, y = anchor
+            return f"{{\\an5\\pos({x * play_res_x:.3f},{y * 288:.3f})}}"
         return "{\\an5}" if any(a <= t < b for a, b in seam_ranges) else ""
+
+    play_res_x = round(288 * canvas_aspect) if anchor is not None else None
 
     safe_font = _sanitize_font_name(font_name)
     base_opacity = _clamp_number(base_opacity, 0.05, 1.0, 1.0)
@@ -485,6 +497,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
+        + (f"PlayResX: {play_res_x}\n" if play_res_x is not None else "") +
         "PlayResY: 288\n"
         "WrapStyle: 0\n"
         "ScaledBorderAndShadow: yes\n"
@@ -597,7 +610,7 @@ def _sanitize_font_name(name):
 def subtitles_filter(srt_path, alignment=2, fontsize=16,
                      font_name="Verdana", font_color="#FFFFFF",
                      border_color="#000000", border_width=2,
-                     bg_color="#000000", bg_opacity=0.0):
+                     bg_color="#000000", bg_opacity=0.0, fonts_dir=None):
     """The -vf string burn_subtitles uses (also fed to hooks.add_hook_to_video)."""
     # Position mapping
     ass_alignment = 2
@@ -654,7 +667,9 @@ def subtitles_filter(srt_path, alignment=2, fontsize=16,
 
     # Let libass see the fonts bundled with the app (e.g. Anton for Impact)
     # even when the system fontconfig has no cache for them.
-    fonts_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+    fonts_dir = fonts_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+    if "'" in str(fonts_dir):
+        raise ValueError("font directory cannot contain an apostrophe")
     safe_fonts_dir = _escape_ffmpeg_filter_value(fonts_dir)
 
     # The first option is named explicitly (filename=) rather than positional:
@@ -688,7 +703,7 @@ def _video_size(path):
 def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=16,
                    font_name="Verdana", font_color="#FFFFFF",
                    border_color="#000000", border_width=2,
-                   bg_color="#000000", bg_opacity=0.0, mark=None):
+                   bg_color="#000000", bg_opacity=0.0, mark=None, fonts_dir=None):
     """
     Burns subtitles into the video using FFmpeg.
     Supports two modes:
@@ -703,7 +718,7 @@ def burn_subtitles(video_path, srt_path, output_path, alignment=2, fontsize=16,
     vf = subtitles_filter(srt_path, alignment=alignment, fontsize=fontsize,
                           font_name=font_name, font_color=font_color,
                           border_color=border_color, border_width=border_width,
-                          bg_color=bg_color, bg_opacity=bg_opacity)
+                          bg_color=bg_color, bg_opacity=bg_opacity, fonts_dir=fonts_dir)
 
     tail = ['-c:a', 'copy', *video_encode_args(QUALITY), *METADATA_SCRUB,
             '-movflags', '+faststart']

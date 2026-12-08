@@ -44,6 +44,82 @@ def _request(method, path, json_body=None):
     return asyncio.run(_do())
 
 
+def test_fast_recut_reapplies_template_hook_before_captioning(job, monkeypatch):
+    from types import SimpleNamespace
+    from template_system.models import TemplateDocument, TemplateRecipe
+    from template_system.storage import LocalTemplateStorage
+    import template_system.generation as generation
+
+    template = TemplateDocument(id="tpl_recut00001", name="Template",
+        recipe=TemplateRecipe.model_validate({"hook": {"enabled": True, "text": "Reference"}}))
+    LocalTemplateStorage(job["dir"] / "templates").create(template)
+    metadata = json.loads(job["meta_path"].read_text())
+    clip = metadata["shorts"][0]
+    clip["template_application"] = {"template_id": template.id,
+        "resolved_recipe": template.recipe.model_dump(mode="json")}
+    clip["auto_hook"] = {"text": "Clip hook", "template": True}
+    job["meta_path"].write_text(json.dumps(metadata))
+    calls = []
+
+    def render_layers(storage, template_id, path, transcript, start, end, hook_text, **kwargs):
+        calls.append((template_id, hook_text, kwargs))
+        target = os.path.join(os.path.dirname(path), "hooked_1_" + os.path.basename(path))
+        with open(target, "wb") as handle:
+            handle.write(b"hook")
+        return SimpleNamespace(output_path=target)
+
+    def perform_recut(**kwargs):
+        name = "recut_1_" + kwargs["clean_name"]
+        path = os.path.join(kwargs["output_dir"], name)
+        with open(path, "wb") as handle:
+            handle.write(b"clean")
+        return os.path.basename(kwargs["postprocessor"](path)), name
+
+    monkeypatch.setattr(generation, "render_generated_layers", render_layers)
+    monkeypatch.setattr(recut, "perform_recut", perform_recut)
+    response = _request("POST", "/api/clip/rerender", {"job_id": JOB_ID, "clip_index": 0,
+        "segments": [{"start": 12, "end": 20}], "reapply_captions": False})
+    assert response.status_code == 200, response.text
+    assert calls[0][0:2] == (template.id, "Clip hook")
+    assert calls[0][2]["render_visuals"] is False
+    assert calls[0][2]["render_captions"] is False
+    assert "hooked_1_" in response.json()["new_video_url"]
+
+
+def test_caption_edit_updates_the_live_clip_style(job, monkeypatch):
+    def fake_burn(_input, output, *_args):
+        with open(output, "wb") as handle:
+            handle.write(b"caption")
+        return True
+
+    monkeypatch.setattr(app_module, "_burn_caption_style", fake_burn)
+    response = _request("POST", "/api/subtitle", {
+        "job_id": JOB_ID, "clip_index": 0, "style": "karaoke",
+        "font_name": "Arial", "font_color": "#FFFF00"})
+    assert response.status_code == 200, response.text
+    assert app_module.jobs[JOB_ID]["result"]["clips"][0]["caption_style"]["font_color"] == "#FFFF00"
+
+
+def test_template_caption_font_is_available_for_editor_preview(job):
+    import hashlib
+    from template_system.models import TemplateAsset, TemplateDocument, TemplateRecipe
+    from template_system.storage import LocalTemplateStorage
+    data = b'font bytes'
+    asset = TemplateAsset(id='font1', path='assets/font.ttf', media_type='font/ttf',
+                          size_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    recipe = TemplateRecipe.model_validate({'captions': {'enabled': True, 'font_family': 'Custom',
+                                                          'font_asset_id': 'font1'}})
+    template = TemplateDocument(id='tpl_preview001', name='Font', recipe=recipe, assets=[asset])
+    LocalTemplateStorage(job['dir'] / 'templates').create(template, asset_payloads={'font1': data})
+    metadata = json.loads(job['meta_path'].read_text())
+    metadata['shorts'][0]['template_application'] = {'template_id': template.id,
+        'resolved_recipe': recipe.model_dump(mode='json')}
+    job['meta_path'].write_text(json.dumps(metadata))
+    response = _request('GET', f'/api/clip/{JOB_ID}/0/template-font')
+    assert response.status_code == 200
+    assert response.content == data
+
+
 @pytest.fixture()
 def job(tmp_path, monkeypatch):
     """A completed job on disk + in memory: canonical clip, metadata with
