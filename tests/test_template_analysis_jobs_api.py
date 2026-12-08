@@ -34,9 +34,7 @@ def _configure(monkeypatch, tmp_path):
     store = AnalysisJobStore(tmp_path / "persistent-template-analysis")
     monkeypatch.setattr(app_module, "_template_analysis_store", lambda: store)
     monkeypatch.setattr(app_module, "_assert_data_storage_available", lambda: None)
-    monkeypatch.setattr(app_module, "_reference_templates_local_only", lambda: None)
     monkeypatch.setattr(app_module, "MAX_FILE_SIZE_MB", 1)
-    monkeypatch.setattr(app_module, "BILLING_ENABLED", False)
     return store
 
 
@@ -72,7 +70,6 @@ def test_local_template_library_failure_returns_diagnostic_and_logs_traceback(
     monkeypatch, caplog
 ):
     monkeypatch.setattr(app_module, "_assert_data_storage_available", lambda: None)
-    monkeypatch.setattr(app_module, "_reference_templates_local_only", lambda: None)
 
     def missing_package():
         raise ModuleNotFoundError("template_system")
@@ -96,7 +93,6 @@ def test_template_analysis_list_failure_returns_diagnostic_and_logs_traceback(
     monkeypatch, caplog
 ):
     monkeypatch.setattr(app_module, "_assert_data_storage_available", lambda: None)
-    monkeypatch.setattr(app_module, "_reference_templates_local_only", lambda: None)
 
     def missing_package():
         raise ModuleNotFoundError("template_system")

@@ -108,7 +108,6 @@ def handoff(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "OUTPUT_DIR", str(output_root))
     monkeypatch.setattr(app_module, "UPLOAD_DIR", str(upload_root))
     monkeypatch.setattr(app_module, "capture_sessions", manager)
-    monkeypatch.setattr(app_module, "BILLING_ENABLED", False)
     monkeypatch.setattr(app_module, "_DESKTOP_API_TOKEN", "test-desktop-session-token")
     monkeypatch.setattr(app_module, "jobs", {})
     monkeypatch.setattr(app_module, "_job_seq", itertools.count())
@@ -122,7 +121,6 @@ def handoff(tmp_path, monkeypatch):
     async def reserve(*_args, **_kwargs):
         return None, 2, None, "self_host", None
 
-    monkeypatch.setattr(app_module, "reserve_process_minutes", reserve)
     monkeypatch.setattr(
         app_module.local_library,
         "reserve_project",
@@ -482,19 +480,4 @@ def test_manifest_failure_marks_candidate_and_local_library_retryable(handoff, m
     assert list(upload_root.iterdir()) == []
     assert not (output_root / manager.snapshot["generation_job_id"]).exists()
     assert library_statuses == [(manager.snapshot["generation_job_id"], "failed")]
-    assert queued == []
-
-
-def test_candidate_generation_is_disabled_in_managed_cloud_mode(handoff, monkeypatch):
-    _output_root, _upload_root, _original, manager, queued = handoff
-    monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
-
-    response = _post_process({
-        "community_candidate_id": manager.snapshot["candidate_id"],
-        "acknowledged": True,
-    })
-
-    assert response.status_code == 403
-    assert manager.snapshot["generation_status"] == "not_started"
-    assert manager.snapshot["generation_job_id"] is None
     assert queued == []

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 EXIT_CODE = 75
+TRANSCRIPT_CHECKPOINT = ".transcript_checkpoint.json"
 _FILENAME = ".gemini-clip-retry.json"
 
 
@@ -13,6 +14,12 @@ def save(output_dir, source, title, transcript, layout, subtitle_band):
     payload = dict(source=str(path), title=title, size=stat.st_size,
                    mtime_ns=stat.st_mtime_ns, transcript=bool(transcript),
                    layout=layout, subtitle_band=subtitle_band)
+    if transcript:
+        checkpoint = target.parent / TRANSCRIPT_CHECKPOINT
+        if checkpoint.is_symlink() or not checkpoint.is_file():
+            raise OSError("Gemini retry transcript is unavailable")
+        checkpoint_stat = checkpoint.stat()
+        payload["transcript_fingerprint"] = [checkpoint_stat.st_size, checkpoint_stat.st_mtime_ns]
     temp = target.with_suffix(".tmp")
     temp.write_text(json.dumps(payload), encoding="utf-8")
     temp.replace(target)
@@ -45,9 +52,13 @@ def load(output_dir, uploaded_source):
         stat = resolved.stat()
         if (stat.st_size, stat.st_mtime_ns) != (cached["size"], cached["mtime_ns"]):
             return None
-        transcript = root / ".transcript_checkpoint.json"
-        if cached["transcript"] and (transcript.is_symlink() or not transcript.is_file()):
-            return None
+        if cached["transcript"]:
+            transcript = root / TRANSCRIPT_CHECKPOINT
+            if transcript.is_symlink() or not transcript.is_file():
+                return None
+            transcript_stat = transcript.stat()
+            if cached.get("transcript_fingerprint") != [transcript_stat.st_size, transcript_stat.st_mtime_ns]:
+                return None
         return cached
     except (OSError, TypeError, ValueError, KeyError, RuntimeError):
         return None

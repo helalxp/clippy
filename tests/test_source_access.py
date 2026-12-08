@@ -97,32 +97,6 @@ class TestSelfHostStaysOpen:
         assert _get("/api/source/nobody-home").status_code == 404
 
 
-class TestSignature:
-    def test_binds_the_job_and_the_expiry(self):
-        exp = int(time.time()) + 60
-        sig = app_module._source_signature(JOB_ID, exp)
-        # A signature that travelled to another job, or that was stretched to a
-        # later expiry, must not verify — otherwise one leaked link opens
-        # everything, forever.
-        assert app_module._source_signature("other-job", exp) != sig
-        assert app_module._source_signature(JOB_ID, exp + 1) != sig
-        assert app_module._source_signature(JOB_ID, exp) == sig
-
-    def test_is_opaque(self):
-        exp = int(time.time()) + 60
-        sig = app_module._source_signature(JOB_ID, exp)
-        assert len(sig) == 32
-        assert JOB_ID not in sig and str(exp) not in sig
-
-    def test_a_stale_expiry_is_not_accepted(self, job):
-        # The endpoint only trusts a signature while exp is in the future; the
-        # check is `exp > now`, so a past one falls through to the owner check.
-        past = int(time.time()) - 1
-        r = _get(f"/api/source/{JOB_ID}?exp={past}&sig={app_module._source_signature(JOB_ID, past)}")
-        # Self-host has no owner, so it still serves — what matters is that the
-        # stale signature was not what let it through.
-        assert r.status_code == 200
-        assert not (past > time.time())
 
 
 class TestRetainedSourceSweep:
@@ -189,27 +163,3 @@ class TestSourceUrlNeverMintsBlind:
         r = _get("/api/source-url/nobody-home")
         assert r.status_code == 200
         assert r.json()["url"] == "/api/source/nobody-home"
-
-    def test_cloud_refuses_instead_of_signing(self, tmp_path, monkeypatch):
-        # With billing on, an unresolvable job used to get a valid capability
-        # for the asking. It must 404 instead.
-        #
-        # _signed_source_url is stubbed so that reopening the hole fails on the
-        # assertion below and not on _cloud_config being None off-billing: a
-        # test that only passes because the minter happens to crash would stop
-        # guarding the moment the minter stopped crashing.
-        monkeypatch.setattr(app_module, "OUTPUT_DIR", str(tmp_path))
-        monkeypatch.setattr(app_module, "UPLOAD_DIR", str(tmp_path))
-        monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
-        monkeypatch.setattr(app_module, "_signed_source_url", lambda j: f"/signed/{j}")
-        assert _get("/api/source-url/nobody-home").status_code == 404
-
-    def test_cloud_still_serves_the_owner(self, job, monkeypatch):
-        # The job fixture stamps user_id None (self-host style), which
-        # _assert_job_owner treats as "nothing to check", so this proves the
-        # refusal above is about the missing record and not a blanket block.
-        monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
-        monkeypatch.setattr(app_module, "_signed_source_url", lambda j: f"/signed/{j}")
-        r = _get(f"/api/source-url/{JOB_ID}")
-        assert r.status_code == 200
-        assert r.json()["url"] == f"/signed/{JOB_ID}"

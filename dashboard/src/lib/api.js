@@ -1,28 +1,6 @@
 // API client for the local desktop backend.
 import { getApiUrl } from '../config';
 
-export class QuotaError extends Error {
-  constructor(detail) {
-    super('quota_exceeded');
-    this.name = 'QuotaError';
-    this.minutesRequired = detail?.minutes_required;
-    this.minutesRemaining = detail?.minutes_remaining;
-    // Minutes of the source the server offers to clip instead (0 = no offer).
-    this.partialMinutes = Number(detail?.partial_minutes) || 0;
-  }
-}
-
-// A 402 caught outside the main clip flow (thumbnails, clip editor, autopilot):
-// ask the app shell to open the quota wall instead of a dead-end error. `source`
-// tags CheckoutStarted so each surface can be measured.
-export const QUOTA_WALL_EVENT = 'os:quota-wall';
-export function openQuotaWall(err, source) {
-  try {
-    window.dispatchEvent(new CustomEvent(QUOTA_WALL_EVENT, {
-      detail: { required: err?.minutesRequired, remaining: err?.minutesRemaining, source },
-    }));
-  } catch (_) { /* ignore */ }
-}
 
 // The desktop runtime gate attaches the per-launch local API token.
 export async function apiFetch(path, options = {}) {
@@ -30,14 +8,6 @@ export async function apiFetch(path, options = {}) {
 
   const res = await fetch(getApiUrl(path), { ...options, headers });
 
-  if (res.status === 402) {
-    let detail = {};
-    try {
-      const body = await res.clone().json();
-      detail = body.detail || body;
-    } catch (_) { /* ignore */ }
-    throw new QuotaError(detail);
-  }
   return res;
 }
 

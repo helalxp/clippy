@@ -191,3 +191,13 @@ The active state and prioritized remaining work are recorded in `CLAUDE_CODE_HAN
 Latest source validation: backend 1,525 passed / 32 skipped, excluding the unfinished MCP stdio test; dashboard 21 passed and production build succeeded. Desktop bootstrap focused checks passed. The prior payload predates recent changes; rebuild and validate the current package before claiming installer acceptance.
 
 The latest sweep removed unused hosted History/Autopilot UI and the upstream promotional banner, updated visible branding, fixed local-mode environment for runtime checks, and protected unarchived job output against temporary cleanup. Protected failed/interrupted jobs need a recovery/discard flow; older unmarked failures are not retroactively protected. See the handoff for details and remaining gates.
+
+## 2026-12-08: local performance audit and retirement
+
+Baseline: `4d4894c` on the local performance branch. Inventory: 563 tracked files; parsed 282 Python files and reviewed symbol references, frontend reachability, shipped payload, and Windows setup paths. Deep reviews targeted generation/retry, clips/layout, dashboard, renderer and hosted remnants. This is not a claim that each line has been manually inspected.
+
+- **Retired hosted code:** follow the actual entry points instead of inferring from imports. Hosted billing was already hard-disabled in the desktop backend. The separate local MCP transport still consulted the inherited flag; remove the retired authentication and publish routes without removing its local generation/edit tools.
+- **Complexity:** the biggest functions mix source admission, rendering, or archive recovery. Remove confirmed dormant branches and the unused render-owner bookkeeping first; avoid splitting a live pipeline solely because it is large. The standalone thumbnail non-publishing tools remain outside the desktop payload.
+- **Correctness:** retry must reject a missing, malformed or changed transcript without repeating work, and asynchronous job responses must not overwrite a newer job. A later webcam verification failure must not erase earlier confirmed scenes.
+- **Kept deliberately:** native and browser renderers, local Library and legacy project reads, Community Highlights OAuth, per-session API protection, path and secret guards, video rights checks and user data. Repository cleanup does not decommission external services or delete credentials or databases.
+- **Follow-up:** profile startup and record measurements before tuning. The Remotion service now caps terminal statuses at 256 and expires them after 30 minutes without deleting outputs or expiring active jobs. Revisit relative caption anchoring only with explicit output expectations.

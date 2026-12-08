@@ -1797,7 +1797,7 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
 # of the pipeline that ran before the interruption, so the finished transcript
 # is left in the job directory and picked up by the re-run instead of
 # transcribing again. Same shape and same validation as --transcript.
-TRANSCRIPT_CHECKPOINT = ".transcript_checkpoint.json"
+TRANSCRIPT_CHECKPOINT = generation_retry.TRANSCRIPT_CHECKPOINT
 
 
 def _checkpoint_source_key(input_video, duration):
@@ -1809,14 +1809,23 @@ def _checkpoint_source_key(input_video, duration):
 
 
 def save_transcript_checkpoint(output_dir, transcript, input_video, duration):
-    """Best effort: a failure here must never fail the job."""
+    """Write a complete checkpoint before publishing it for a later retry."""
+    target = os.path.join(output_dir, TRANSCRIPT_CHECKPOINT)
+    temporary = target + ".tmp"
     try:
         payload = {"source": _checkpoint_source_key(input_video, duration),
                    "transcript": transcript}
-        with open(os.path.join(output_dir, TRANSCRIPT_CHECKPOINT), "w") as f:
+        with open(temporary, "w") as f:
             json.dump(payload, f)
+        os.replace(temporary, target)
+        return True
     except Exception as e:
         print(f"⚠️ Could not save transcript checkpoint: {e}")
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        return False
 
 
 def load_transcript_checkpoint(output_dir, input_video, duration):
@@ -2615,10 +2624,16 @@ if __name__ == '__main__':
                 clips_data = (get_viral_clips(transcript, duration) if transcript is not None
                               else get_visual_clips(input_video, duration))
             except gemini_worker.TemporaryGenerationError:
-                if transcript is not None:
-                    save_transcript_checkpoint(output_dir, transcript, input_video, duration)
-                generation_retry.save(output_dir, input_video, video_title, transcript,
-                                      layout_choice, source_subtitle_band)
+                generation_retry.clear(output_dir)
+                try:
+                    if transcript is not None and not save_transcript_checkpoint(
+                            output_dir, transcript, input_video, duration):
+                        raise OSError("could not save transcript")
+                    generation_retry.save(output_dir, input_video, video_title, transcript,
+                                          layout_choice, source_subtitle_band)
+                except OSError as error:
+                    print(f"Gemini is temporarily unavailable; prepared retry could not be saved ({error}).")
+                    raise SystemExit(1) from None
                 print("❌ Gemini is temporarily unavailable. Retry Gemini to keep your prepared video.")
                 raise SystemExit(generation_retry.EXIT_CODE)
 

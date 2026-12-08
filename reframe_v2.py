@@ -72,7 +72,13 @@ def reference_inset_scenes(video_path, scene_boundaries, strategies, diagnostics
             # independent local support before carrying it to any other shot.
             i, start, end, box = max(group, key=lambda item: item[2] - item[1])
             calls += 1
-            confirmed = camera_inset.confirm_webcam(video_path, box, start_frame=start, end_frame=end)
+            try:
+                confirmed = camera_inset.confirm_webcam(video_path, box, start_frame=start, end_frame=end)
+            except Exception as error:
+                for idx, *_ in group:
+                    rows[idx]['outcome'] = 'verification_unavailable'
+                print(f"Reference camera verification unavailable ({type(error).__name__}); keeping the source layout for this group.")
+                continue
             verdict = ('present' if confirmed is True else
                        'candidate_rejected' if confirmed is False else 'verification_uncertain')
             for idx, s, e, local_box in group:

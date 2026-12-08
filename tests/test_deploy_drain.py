@@ -67,8 +67,7 @@ class TestHeartbeat:
 
 
 class TestResumeScan:
-    @pytest.mark.parametrize("billing", [False, True])
-    def test_resume_preserves_local_proxy_without_cloud_ledger(self, out, monkeypatch, billing):
+    def test_resume_preserves_local_proxy_without_cloud_ledger(self, out, monkeypatch):
         from types import SimpleNamespace
 
         _manifest(out, "j1")
@@ -83,7 +82,6 @@ class TestResumeScan:
             return original_import(name, globals, locals, fromlist, level)
 
         monkeypatch.setattr(builtins, "__import__", guarded_import)
-        monkeypatch.setattr(app_module, "BILLING_ENABLED", billing)
         monkeypatch.setenv("PROXY_URL", "http://proxy.example")
         app_module._resume_interrupted_jobs()
         assert calls == []

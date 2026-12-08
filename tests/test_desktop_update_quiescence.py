@@ -23,7 +23,6 @@ def reset_maintenance_state(monkeypatch):
     monkeypatch.setattr(app_module, "_MAINTENANCE_ACTIVE_BACKGROUND_TASKS", 0)
     monkeypatch.setattr(app_module, "jobs", {})
     monkeypatch.setattr(app_module, "pending_uploads", {})
-    monkeypatch.setattr(app_module, "publish_jobs", {})
 
 
 def test_update_prepare_and_cancel_reopen_request_admission():
@@ -44,7 +43,6 @@ def test_update_prepare_and_cancel_reopen_request_admission():
         ("jobs", {"job-1": {"status": "processing"}}),
         ("jobs", {"job-1": {"status": "queued"}}),
         ("pending_uploads", {"upload-1": {"complete": False}}),
-        ("publish_jobs", {"publish-1": {"status": "uploading"}}),
     ],
 )
 def test_update_prepare_refuses_active_work_and_releases_gate(monkeypatch, state_name, state):

@@ -40,22 +40,16 @@ SERVER_INFO = {"name": "openshorts", "title": "OpenShorts", "version": "1.0.0"}
 INSTRUCTIONS = (
     "OpenShorts turns long videos (YouTube URLs or direct video files) into "
     "short vertical clips. process_video takes the video URL as the user gave "
-    "it; OpenShorts downloads, transcribes and analyses the video on its own "
-    "servers, so the video does not need to be opened or transcribed first. "
+    "it; Clippy downloads, transcribes and analyses the video locally, so the video does not need to be opened or transcribed first. "
     "Typical flow: process_video, then get_job_status until the job is "
     "'completed' (a job takes a few minutes; checking every 30-60 seconds is "
     "enough, or pass webhook_url), then list_clips, and optionally "
-    "add_subtitles, recut_clip or publish_clip. get_quota shows the minutes "
-    "left. If a tool reports quota_exceeded or no_plan, it also returns an "
-    "upgrade_url the user can open to add minutes. Processing requires the "
-    "user to own the video or hold the rights to it: confirm this with the "
-    "user, then pass confirm_rights=true. publish_clip posts only to the "
-    "accounts the user connected, and only when the user asks for it."
+    "add_subtitles or recut_clip. Processing requires the user to own the video "
+    "or hold the rights to it: confirm this with the user, then pass confirm_rights=true."
 )
 
-# Headers an MCP caller may use to authenticate / bring their own keys; they are
-# forwarded verbatim to the internal endpoints so every existing auth path works.
-_FORWARD_HEADERS = ("authorization", "x-api-key", "x-gemini-key", "x-upload-post-key")
+# The caller may supply the Gemini provider key for the internal request.
+_FORWARD_HEADERS = ("x-gemini-key",)
 
 _LOG_TAIL = 10  # status logs are for humans; agents only need the tail
 
@@ -208,12 +202,8 @@ TOOLS = [
     },
     {
         "name": "get_quota",
-        "title": "Get plan and remaining minutes",
-        "description": (
-            "The authenticated user's plan and remaining processing minutes. "
-            "Call before large jobs; process_video fails with quota_exceeded "
-            "when the balance is insufficient."
-        ),
+        "title": "Check local processing quota",
+        "description": "Compatibility tool: local Clippy has no minute quota.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -309,32 +299,6 @@ TOOLS = [
             "required": ["job_id", "clip_index", "segments"],
         },
     },
-    {
-        "name": "publish_clip",
-        "title": "Publish a clip to social platforms",
-        "description": (
-            "Post one clip to the user's connected accounts (TikTok lands as a "
-            "draft in the app; Instagram and YouTube publish directly). Requires "
-            "a connected social profile (cloud) or an Upload-Post key (self-host). "
-            "Optionally schedule with an ISO-8601 scheduled_date."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "job_id": {"type": "string"},
-                "clip_index": {"type": "integer"},
-                "platforms": {
-                    "type": "array",
-                    "items": {"type": "string", "enum": ["tiktok", "instagram", "youtube"]},
-                },
-                "title": {"type": "string"},
-                "description": {"type": "string"},
-                "scheduled_date": {"type": "string", "description": "ISO-8601; omit to post now."},
-                "timezone": {"type": "string"},
-            },
-            "required": ["job_id", "clip_index", "platforms"],
-        },
-    },
 ]
 
 # Behaviour hints hosts use to decide what needs the user's confirmation; the
@@ -350,7 +314,6 @@ _ANNOTATIONS = {
     "add_subtitles": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     # Replaces the clip's current render with the new cut.
     "recut_clip": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
-    "publish_clip": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True},
 }
 for _tool in TOOLS:
     _tool["annotations"] = {"title": _tool["title"], **_ANNOTATIONS[_tool["name"]]}
@@ -477,25 +440,7 @@ async def _tool_list_clips(client, args):
 
 
 async def _tool_get_quota(client, args):
-    resp = await client.get("/api/me")
-    # 401: anonymous. 404: self-host, where /api/me isn't even mounted (the
-    # cloud router only registers under BILLING_ENABLED). Neither is an error
-    # from the agent's point of view — there is simply no quota to report.
-    if resp.status_code in (401, 404):
-        return {"self_host_or_anonymous": True,
-                "note": "No authenticated cloud user; if this is a self-hosted "
-                        "instance there is no minute quota."}, False
-    if resp.status_code >= 400:
-        return _api_error(resp), True
-    data = resp.json()
-    out = {"plan": data.get("plan"), "entitled": data.get("entitled"),
-           "minutes": data.get("minutes"),
-           "upload_post_profile": data.get("upload_post_profile")}
-    if data.get("plan") in (None, "free") or not data.get("entitled"):
-        # The link an agent hands the user when the free minutes run short.
-        from cloud.config import settings
-        out["upgrade_url"] = f"{settings.frontend_url}/#/pricing?plan=starter&src=api"
-    return out, False
+    return {"self_host_or_anonymous": True, "note": "Local Clippy has no minute quota."}, False
 
 
 async def _tool_add_subtitles(client, args):
@@ -533,18 +478,6 @@ async def _tool_recut_clip(client, args):
     return resp.json(), False
 
 
-async def _tool_publish_clip(client, args):
-    body = {"job_id": args["job_id"], "clip_index": args["clip_index"],
-            "platforms": args["platforms"]}
-    for k in ("title", "description", "scheduled_date", "timezone"):
-        if args.get(k) is not None:
-            body[k] = args[k]
-    resp = await client.post("/api/social/post", json=body)
-    if resp.status_code >= 400:
-        return _api_error(resp), True
-    return resp.json(), False
-
-
 _TOOL_IMPLS = {
     "process_video": _tool_process_video,
     "create_upload": _tool_create_upload,
@@ -553,7 +486,6 @@ _TOOL_IMPLS = {
     "get_quota": _tool_get_quota,
     "add_subtitles": _tool_add_subtitles,
     "recut_clip": _tool_recut_clip,
-    "publish_clip": _tool_publish_clip,
 }
 
 
@@ -655,37 +587,8 @@ async def handle_message(msg, tool_caller) -> Optional[dict]:
 # --------------------------------------------------------------------------- #
 # Transport endpoints
 # --------------------------------------------------------------------------- #
-def _billing_enabled() -> bool:
-    return os.environ.get("BILLING_ENABLED", "").lower() in ("1", "true", "yes")
-
-
-async def _authorized(request: Request) -> bool:
-    """Cloud mode requires a resolvable user (API key or JWT) before any RPC.
-
-    The internal endpoints would each reject anonymous calls anyway; failing
-    once here with a clear 401 is what lets MCP clients surface 'add your API
-    key' instead of a per-tool 402. Self-host stays open (BYOK)."""
-    if not _billing_enabled():
-        return True
-    from cloud.auth import get_current_user_optional
-    return (await get_current_user_optional(request)) is not None
-
-
 @router.post("/mcp")
 async def mcp_endpoint(request: Request):
-    if not await _authorized(request):
-        # OAuth-capable clients (claude.ai, ChatGPT) read resource_metadata off
-        # this header and run the login flow themselves; everyone else gets the
-        # API-key hint in the body.
-        from cloud import mcp_oauth
-        u = request.base_url
-        return JSONResponse(
-            {"error": "Authentication required. Connect with OAuth (claude.ai, ChatGPT) "
-                      "or pass an OpenShorts API key: Authorization: Bearer osk_... "
-                      "(create one in the dashboard)."},
-            status_code=401,
-            headers={"WWW-Authenticate": mcp_oauth.www_authenticate(f"{u.scheme}://{u.netloc}")},
-        )
     try:
         msg = json.loads(await request.body())
     except Exception:

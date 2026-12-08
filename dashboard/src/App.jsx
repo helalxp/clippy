@@ -12,25 +12,15 @@ import UGCGallery from './components/UGCGallery';
 import DeferredFeature from './components/DeferredFeature';
 import ClipEditor from './components/ClipEditor';
 import ReframeEditor from './components/ReframeEditor';
-import UsageMeter from './components/UsageMeter';
-import TopUpModal from './components/TopUpModal';
-import WatermarkModal, { watermarkNoticeDismissed } from './components/WatermarkModal';
-import { getApiUrl } from './config';
-import PlanChoiceModal from './components/PlanChoiceModal';
-import ClipTutorial from './components/ClipTutorial';
-import OnboardingSurvey from './components/OnboardingSurvey';
-import TrialUpgradeModal from './components/TrialUpgradeModal';
-import LoginModal from './components/LoginModal';
-import TrialGate from './components/TrialGate';
-import AdvancedBanner from './components/AdvancedBanner';
 import LocalLibraryTab from './components/LocalLibraryTab';
+import { getApiUrl } from './config';
+import ClipTutorial from './components/ClipTutorial';
 import ReferenceTemplateLibrary from './components/ReferenceTemplateLibrary';
 import CommunityHighlightsConnections from './components/CommunityHighlightsConnections';
 import CommunityHighlightsMonitor from './components/CommunityHighlightsMonitor';
-import ProfileMenu from './components/ProfileMenu';
 import Modal from './components/ui/Modal';
 import { useAuth } from './contexts/AuthContext';
-import { apiFetch, apiJson, QuotaError, QUOTA_WALL_EVENT } from './lib/api';
+import { apiFetch, apiJson } from './lib/api';
 import { requiresGenerationKey } from './lib/generationGate';
 
 // Enhanced "Encryption" using XOR + Base64 with a Salt
@@ -79,57 +69,6 @@ const TikTokIcon = ({ size = 16, className = "" }) => (
   </svg>
 );
 
-/* The job a signed-out visitor started, parked until they come back signed in.
- *
- * Pressing "get free clips" without a session used to open the login modal and
- * drop the work on the floor: the magic link lands on a fresh document, so the
- * pasted URL was gone and the highest-intent step in the funnel ended in an
- * empty form. The same is true of the Google round trip.
- *
- * So the request is written down before the redirect and replayed after it.
- * localStorage rather than sessionStorage because the magic link usually opens
- * in a new tab, and a TTL because a request parked last week is not what the
- * user is doing now. File uploads cannot be serialised (a File is not JSON), so
- * those are only resumed within the same document, via the in-memory fallback. */
-const PENDING_JOB_KEY = 'os_pending_job';
-const PENDING_JOB_TTL_MS = 60 * 60 * 1000;
-let pendingJobInMemory = null;
-
-function stashPendingJob(data) {
-  const stamp = Date.now();
-  const entry = { stamp, data: { ...data, payload: typeof data?.payload === 'string' ? data.payload : null } };
-  pendingJobInMemory = { stamp, data };
-  try {
-    localStorage.setItem(PENDING_JOB_KEY, JSON.stringify(entry));
-  } catch (_) { /* private mode: the in-memory copy still covers same-document flows */ }
-  return stamp;
-}
-
-function peekPendingJob() {
-  try {
-    const raw = localStorage.getItem(PENDING_JOB_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed?.data?.payload && Date.now() - (parsed.stamp || 0) < PENDING_JOB_TTL_MS) {
-        return parsed;
-      }
-      localStorage.removeItem(PENDING_JOB_KEY);
-    }
-  } catch (_) { /* ignore */ }
-  // A File cannot survive a reload; this covers a sign-in that did not reload.
-  if (pendingJobInMemory && Date.now() - pendingJobInMemory.stamp < PENDING_JOB_TTL_MS) {
-    return pendingJobInMemory;
-  }
-  return null;
-}
-
-function clearPendingJob() {
-  pendingJobInMemory = null;
-  try {
-    localStorage.removeItem(PENDING_JOB_KEY);
-  } catch (_) { /* ignore */ }
-}
-
 const formatRetention = (seconds) => {
   if (seconds >= 86400) return `${Math.round(seconds / 86400)} day${seconds >= 172800 ? 's' : ''}`;
   if (seconds >= 3600) return `${Math.round(seconds / 3600)} hour${seconds >= 7200 ? 's' : ''}`;
@@ -156,42 +95,23 @@ const readableError = (raw) => {
 // already purged server-side fails gracefully and clears the saved session.
 const SESSION_MAX_AGE = 86400000; // 24 hours
 
-// Mock polling function
+// Read status from the local job queue.
 const pollJob = async (jobId) => {
-  const res = await apiFetch(`/api/status/${jobId}`);
-  if (!res.ok) throw new Error('Status check failed');
-  return res.json();
+  return apiJson(`/api/status/${encodeURIComponent(jobId)}`);
 };
 
 function App() {
-  // Cloud auth/billing session (inert when billing is disabled).
-  const { billingEnabled, isManaged, isSignedIn, me, plan, refreshMe, jobRetentionSeconds, localLlm } = useAuth();
-  const [showLogin, setShowLogin] = useState(false);
-  const [showTopUp, setShowTopUp] = useState(false);
-  // Free plan: "want the watermark off?" once per job, when the clips land.
-  const [showWmNotice, setShowWmNotice] = useState(false);
-  const wmNoticedJobRef = useRef(null);
-  const [showPlanChoice, setShowPlanChoice] = useState(false);
+  // Local runtime configuration.
+  const { jobRetentionSeconds, localLlm } = useAuth();
   const [tutorialPhase, setTutorialPhase] = useState(null); // null | intro | coach | celebrate
-  const [showTrialUpgrade, setShowTrialUpgrade] = useState(false);
-  const [topUpInfo, setTopUpInfo] = useState({});
-  // {processed_minutes, total_minutes} when the running/finished job clips
-  // only the first part of the source (the quota wall's free offer).
-  const [partialJob, setPartialJob] = useState(null);
-  // The free plan's first video, clipped whole past the 20-minute balance.
-  const [firstVideoJob, setFirstVideoJob] = useState(false);
   // {position, ahead, eta_seconds} while the job waits in line, else null.
   const [queueInfo, setQueueInfo] = useState(null);
   // Why the last job could not start or failed, in plain words (or '').
   const [jobError, setJobError] = useState('');
   const [geminiRetryJob, setGeminiRetryJob] = useState(null);
   const [retryingGemini, setRetryingGemini] = useState(false);
-  // Durable R2 URLs (per clip index) for the current job — used as a fallback when
-  // the ephemeral local /videos/ files have been cleaned up (e.g. after a reload).
-  const [durableClips, setDurableClips] = useState({});
 
   const [apiKey, setApiKey] = useState(localStorage.getItem('gemini_key') || '');
-  // Social API State - Load encrypted or plain
   // ElevenLabs API State - Load encrypted
   const [elevenLabsKey, setElevenLabsKey] = useState(() => {
     const stored = localStorage.getItem('elevenLabsKey_v1');
@@ -208,6 +128,8 @@ function App() {
 
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [jobId, setJobId] = useState(null);
+  const currentJobId = useRef(jobId);
+  currentJobId.current = jobId;
   const [status, setStatus] = useState('idle'); // idle, processing, complete, error
   const [results, setResults] = useState(null);
   // Best clips first. The backend hands them back in transcript order, which
@@ -302,147 +224,6 @@ function App() {
     setIsSyncedPlaying(false);
   };
 
-  // --- Project persistence (paid mode) ---
-  // Debounced sync of each clip's browser-only edit state (Remotion layers +
-  // current server file) to the backend, so a reopened project resumes intact.
-  const clipStateSync = useRef({ jobId: null, pending: {}, files: {}, timer: null });
-  // Read by in-flight async chases to notice that the user moved on to another job.
-  const jobIdRef = useRef(jobId);
-  useEffect(() => { jobIdRef.current = jobId; }, [jobId]);
-
-  const flushClipState = () => {
-    const s = clipStateSync.current;
-    if (s.timer) { clearTimeout(s.timer); s.timer = null; }
-    const entries = Object.entries(s.pending);
-    if (!s.jobId || entries.length === 0) return;
-    const clips = entries.map(([i, v]) => ({
-      index: Number(i),
-      active_layers: v.activeLayers,
-      server_file: v.serverVideoFile,
-    }));
-    s.pending = {};
-    apiFetch(`/api/projects/${s.jobId}/state`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clips }),
-    }).catch(() => {});
-  };
-
-  // One /api/history read, reduced to this job's clips.
-  const fetchDurableMap = async () => {
-    const d = await apiJson('/api/history');
-    const map = {};
-    for (const v of (d.videos || [])) {
-      if (v.job_id === jobId && v.clip_index != null) map[v.clip_index] = { url: v.view_url, filename: v.filename };
-    }
-    return map;
-  };
-
-  // A server-side edit rewrites the clip's file while the R2 re-archive behind it
-  // is still in flight (_archive_clip_edit_bg is fire-and-forget), so the durable
-  // map goes stale and the card falls back to streaming from the API. Re-read the
-  // map on a backoff until the archived name matches the clip's new file, then it
-  // can play from R2 again. Gives up quietly: staying on /videos is correct, just
-  // slower, and is exactly what happens for self-hosted users all the time.
-  // opts.source / opts.highlight: which surface opened it (CheckoutStarted
-  // source) and which plan the modal puts forward (WatermarkModal: starter).
-  // opts.partialJob: the trimmed job on screen, so the modal sells the rest of it.
-  const openUpsell = (opts = {}) => {
-    setTopUpInfo({ context: 'upsell', source: opts.source, highlight: opts.highlight,
-                   partialJob: opts.partialJob || null });
-    setShowTopUp(true);
-  };
-
-  // Out-of-minutes errors from the thumbnail studio, clip editor and autopilot
-  // (lib/api.openQuotaWall) open the same wall as the main clip flow.
-  const meStatus = me?.status;
-  useEffect(() => {
-    if (!isManaged) return undefined;
-    const onWall = (ev) => {
-      refreshMe();
-      if (meStatus === 'trialing') { setShowTrialUpgrade(true); return; }
-      const d = ev.detail || {};
-      setTopUpInfo({ context: 'wall', required: d.required, remaining: d.remaining, source: d.source });
-      setShowTopUp(true);
-    };
-    window.addEventListener(QUOTA_WALL_EVENT, onWall);
-    return () => window.removeEventListener(QUOTA_WALL_EVENT, onWall);
-  }, [isManaged, meStatus, refreshMe]);
-
-  // The clips just landed on a free account: ask once, per job, whether they
-  // want the mark off. A beat after the grid renders, so the first thing they
-  // see is their clips and not a modal over them.
-  useEffect(() => {
-    if (status !== 'complete' || plan !== 'free' || !isManaged || !jobId) return;
-    if (!(results?.clips?.length > 0)) return;
-    // Not on top of the tutorial's celebrate step: it shows once that closes.
-    if (tutorialPhase === 'coach' || tutorialPhase === 'celebrate') return;
-    if (wmNoticedJobRef.current === jobId || watermarkNoticeDismissed(jobId)) return;
-    wmNoticedJobRef.current = jobId;
-    const t = setTimeout(() => { if (jobIdRef.current === jobId) setShowWmNotice(true); }, 2500);
-    return () => clearTimeout(t);
-  }, [status, plan, isManaged, jobId, results?.clips?.length, tutorialPhase]);
-
-  // Paying re-points the clips already on screen at their clean twins (the API
-  // does it from the Stripe webhook, a few seconds after the plan flips). Chase
-  // the job result until no served file carries the wm_ prefix, then refresh
-  // the durable map so the players switch to the clean R2 copies too.
-  useEffect(() => {
-    if (!isManaged || !jobId || !plan || plan === 'free') return;
-    const isMarked = (c) => /\/wm_[^/]*$/.test(c?.video_url || '');
-    if (!(results?.clips || []).some(isMarked)) return;
-    let cancelled = false;
-    (async () => {
-      for (const delay of [1500, 3000, 6000, 12000, 20000]) {
-        await new Promise((r) => setTimeout(r, delay));
-        if (cancelled || jobIdRef.current !== jobId) return;
-        let data;
-        try { data = await pollJob(jobId); } catch { continue; }
-        if (cancelled || jobIdRef.current !== jobId) return;
-        if (data?.result) setResults(data.result);
-        if (!(data?.result?.clips || []).some(isMarked)) {
-          fetchDurableMap().then((m) => { if (!cancelled) setDurableClips(m); }).catch(() => {});
-          return;
-        }
-      }
-    })();
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [plan, isManaged, jobId]);
-
-  const chaseDurableFile = async (index, expectedFile) => {
-    const forJob = jobId;
-    for (const delay of [2500, 6000, 15000, 30000]) {
-      await new Promise((r) => setTimeout(r, delay));
-      if (jobIdRef.current !== forJob) return;
-      let map;
-      try { map = await fetchDurableMap(); } catch { return; }
-      // A new job started mid-chase: this map describes the old one, so dropping
-      // it here keeps it from overwriting the new job's URLs.
-      if (jobIdRef.current !== forJob) return;
-      setDurableClips(map);
-      if (map[index]?.filename === expectedFile) return;
-    }
-  };
-
-  const handleClipStateChange = (index, state) => {
-    if (!isManaged || !jobId) return;
-    const s = clipStateSync.current;
-    if (s.jobId !== jobId) { s.pending = {}; s.files = {}; s.jobId = jobId; }
-    s.pending[index] = state;
-    // Cards report on mount too, so only an actual change of server file means an
-    // edit just landed. The first report per clip is the mount, never a chase.
-    const files = s.files || (s.files = {});
-    const file = state?.serverVideoFile;
-    if (file && files[index] !== file) {
-      const isMount = files[index] === undefined;
-      files[index] = file;
-      if (!isMount) chaseDurableFile(index, file);
-    }
-    if (s.timer) clearTimeout(s.timer);
-    s.timer = setTimeout(flushClipState, 2000);
-  };
-
   // A recut replaced the clip's server file with a fresh render (burned layers
   // reset), so update the results, the reopened-project state and the synced
   // per-clip edit state, and let the ResultCard remount from the new file.
@@ -469,15 +250,6 @@ function App() {
           : c)),
       };
     });
-    // The old durable R2 object is deleted when the recut is archived, so the
-    // stale URL would 404 as a fallback; drop it until the next refresh.
-    setDurableClips((prev) => {
-      if (!(index in prev)) return prev;
-      const next = { ...prev };
-      delete next[index];
-      return next;
-    });
-    handleClipStateChange(index, { activeLayers: null, serverVideoFile: newFile });
   };
 
   // Apply one subtitle style to every clip of the job, sequentially.
@@ -523,7 +295,6 @@ function App() {
       }
     }
     setBulkSub({ running: false, current: total, total, errors });
-    refreshMe();
     // Refresh results so each ResultCard picks up its new subtitled video_url.
     try {
       const data = await pollJob(jobId);
@@ -621,13 +392,11 @@ function App() {
         if (session.projectState) setProjectState(session.projectState);
         if (session.activeTab) setActiveTab(session.activeTab);
         // If was processing, resume polling; if complete/error, just show results
-        setStatus(session.status === 'processing' ? 'processing' : session.status);
-        if (session.status === 'error') {
-          pollJob(session.jobId).then((data) => {
-            if (data.status === 'failed' && data.can_retry_gemini) {
-              setGeminiRetryJob(session.jobId);
-            }
-          }).catch(() => { /* no resumable job in this app session */ });
+        setJobError(session.jobError || '');
+        setStatus(session.status);
+        // A retry can be accepted before the page persists processing.
+        if (session.status === 'error' || session.status === 'processing') {
+          setStatus('processing');
         }
         setSessionRecovered(true);
         setTimeout(() => setSessionRecovered(false), 5000);
@@ -653,6 +422,7 @@ function App() {
       const sessionData = {
         jobId,
         status,
+        jobError,
         results,
         processingMedia: persistMedia,
         activeTab,
@@ -665,7 +435,7 @@ function App() {
       // localStorage full or serialization error - ignore
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [jobId, status, results, activeTab, noSource, projectState]);
+  }, [jobId, status, jobError, results, activeTab, noSource, projectState]);
 
   useEffect(() => {
     // Encrypt Gemini Key too for consistency if desired, but user asked specifically about Social integration not saving well.
@@ -686,111 +456,65 @@ function App() {
   }, [falKey]);
 
 
-  // For managed users, fetch the durable R2 URLs of the current job's clips. The
-  // preview player prefers them (free egress, edge-served, and not competing with
-  // the renders for the API process), and falls back to /videos when the local
-  // file is newer than the archived one or the signed link fails.
-  // Kept fresh by chaseDurableFile after each edit and by the completion chase
-  // below; until either lands, the card just streams from /videos.
   useEffect(() => {
-    if (!isManaged || !jobId || !(results?.clips?.length)) { setDurableClips({}); return; }
-    let cancelled = false;
-    fetchDurableMap()
-      .then((map) => { if (!cancelled) setDurableClips(map); })
-      .catch(() => {});
-    return () => { cancelled = true; };
-    // Keyed on the clip COUNT, not on results: the status poll hands back a new
-    // results object every couple of seconds while the job runs, and this used to
-    // re-read the history on every one of them.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isManaged, jobId, results?.clips?.length]);
-
-  // A job is marked complete BEFORE _archive_managed_job has finished uploading
-  // (app.py:878), so the read above can land while R2 still has nothing for it and
-  // every card would stream from the API for the rest of the session. Chase until
-  // all clips have a durable copy.
-  useEffect(() => {
-    const count = results?.clips?.length || 0;
-    if (!isManaged || !jobId || status !== 'complete' || !count) return;
-    let cancelled = false;
-    (async () => {
-      for (const delay of [0, 3000, 8000, 20000, 40000]) {
-        if (delay) await new Promise((r) => setTimeout(r, delay));
-        if (cancelled) return;
-        let map;
-        try { map = await fetchDurableMap(); } catch { return; }
-        if (cancelled) return;
-        setDurableClips(map);
-        if (Object.keys(map).length >= count) return;
-      }
-    })();
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isManaged, jobId, status, results?.clips?.length]);
-
-  useEffect(() => {
-    let interval;
-    if ((status === 'processing' || status === 'completed') && jobId) {
-      interval = setInterval(async () => {
-        try {
-          const data = await pollJob(jobId);
-          console.log("Job status:", data);
-
-          // Update results if available (real-time)
-          if (data.result) {
-            setResults(data.result);
-          }
-
-          if (data.partial) setPartialJob(data.partial);
-          setQueueInfo(data.status === 'queued' && data.queue ? data.queue : null);
-
-          if (data.status === 'completed') {
-            setQueueInfo(null);
-            setStatus('complete');
-            clearInterval(interval);
-            refreshMe();
-          } else if (data.status === 'failed') {
-            setGeminiRetryJob(data.can_retry_gemini ? jobId : null);
-            setStatus('error');
-            const errorMsg = data.error || (data.logs && data.logs.length > 0 ? data.logs[data.logs.length - 1] : "Process failed");
-            setJobError(readableError(errorMsg));
-            setLogs(prev => [...prev, "Error: " + errorMsg]);
-            clearInterval(interval);
-            refreshMe();
-          } else {
-            // Update logs if available
-            if (data.logs) {
-              setLogs(data.logs);
-              setLogTimes(data.log_times || []);
-            }
-          }
-        } catch (e) {
-          console.error("Polling error", e);
+    if (status !== 'processing' || !jobId) return;
+    let stopped = false;
+    let timer;
+    const poll = async () => {
+      try {
+        const data = await pollJob(jobId);
+        if (stopped || currentJobId.current !== jobId) return;
+        if (data.result) setResults(data.result);
+        if (data.logs) {
+          setLogs(data.logs);
+          setLogTimes(data.log_times || []);
         }
-      }, 2000);
-    }
-    return () => clearInterval(interval);
-  }, [status, jobId, refreshMe]);
-
+        setQueueInfo(data.status === 'queued' && data.queue ? data.queue : null);
+        if (data.status === 'completed') {
+          setGeminiRetryJob(null);
+          setJobError('');
+          setStatus('complete');
+          return;
+        }
+        if (data.status === 'failed') {
+          setGeminiRetryJob(data.can_retry_gemini ? jobId : null);
+          setJobError(readableError(data.error || data.logs?.at(-1) || 'Process failed'));
+          setStatus('error');
+          return;
+        }
+      } catch (error) {
+        if (stopped || currentJobId.current !== jobId) return;
+        if (error.status === 404) {
+          setJobError('This job is no longer available.');
+          setStatus('error');
+          return;
+        }
+        console.error('Polling error', error);
+      }
+      if (!stopped) timer = setTimeout(poll, 2000);
+    };
+    poll();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [status, jobId]);
 
   const retryGemini = async () => {
     if (!jobId || geminiRetryJob !== jobId || retryingGemini) return;
+    const retryJobId = jobId;
     setRetryingGemini(true);
     try {
       await apiJson('/api/jobs/' + encodeURIComponent(jobId) + '/retry-gemini', { method: 'POST' });
+      if (currentJobId.current !== retryJobId) return;
       setGeminiRetryJob(null);
       setJobError('');
       setStatus('processing');
     } catch (error) {
-      setJobError(error.detail || readableError(error.message));
+      if (currentJobId.current === retryJobId) setJobError(error.detail || readableError(error.message));
     } finally {
       setRetryingGemini(false);
     }
   };
 
-  // Upload-Post is needed for publishing, not local clip generation.
-  const keysMissing = requiresGenerationKey({ billingEnabled, geminiKey: apiKey, localLlm });
-  const needsPlan = billingEnabled && !isManaged;   // hosted, signed-out or no active plan/trial
+  const keysMissing = requiresGenerationKey({ geminiKey: apiKey, localLlm });
 
   // Fresh sign-up: Clip Generator tutorial (AuthContext set os_show_clip_tutorial
   // after the auth redirect). QA: #app?tutorial=1. Resume coach if they refreshed
@@ -806,13 +530,6 @@ function App() {
       if (qa === 'celebrate') { setTutorialPhase('celebrate'); return; }
       if (localStorage.getItem('os_show_clip_tutorial') === '1') showTutorial = true;
       if (localStorage.getItem('os_clip_tutorial') === 'coach') resumeCoach = true;
-      // A request parked before the sign-in redirect is about to resume on its
-      // own: opening the intro ("paste a link and generate") on top of a job
-      // that is already starting contradicts itself. Skip it for this signup.
-      if (showTutorial && peekPendingJob()) {
-        showTutorial = false;
-        localStorage.removeItem('os_show_clip_tutorial');
-      }
     } catch (_) { /* ignore */ }
     if (showTutorial) {
       setTutorialPhase('intro');
@@ -823,27 +540,7 @@ function App() {
     }
   }, []);
 
-  // Legacy: an older build may still have set os_show_plan_choice. Don't open it
-  // on top of the tutorial.
-  useEffect(() => {
-    if (tutorialPhase) return;
-    if (!(billingEnabled && isSignedIn)) return;
-    let showPlans = false;
-    try { showPlans = localStorage.getItem('os_show_plan_choice') === '1'; } catch (_) { /* ignore */ }
-    if (showPlans) {
-      setShowPlanChoice(true);
-      try { localStorage.removeItem('os_show_plan_choice'); } catch (_) { /* ignore */ }
-    }
-  }, [billingEnabled, isSignedIn, tutorialPhase]);
-
   const tutorialLock = tutorialPhase === 'intro' || tutorialPhase === 'coach' || tutorialPhase === 'celebrate';
-
-  // Sign-up survey (cloud/onboarding.py): before the tutorial intro, never on
-  // top of a job that is already running (a parked request resuming, or the
-  // coach phase) or of the celebration.
-  const [surveyDone, setSurveyDone] = useState(false);
-  const showSurvey = billingEnabled && !!me?.onboarding_survey_pending && !surveyDone
-    && (tutorialPhase === null || tutorialPhase === 'intro') && status === 'idle';
 
   useEffect(() => {
     if (tutorialLock && activeTab !== 'dashboard') setActiveTab('dashboard');
@@ -888,30 +585,12 @@ function App() {
   const skipTutorial = () => {
     finishTutorial();
   };
-  // Included in the plan (fully managed, no keys): Clip Generator + YouTube Studio.
-  // Advanced (bring your own fal.ai + ElevenLabs keys): AI Shorts.
-  const INCLUDED_TOOL_TABS = ['dashboard', 'thumbnails'];
-  const ADVANCED_TOOL_TABS = ['saasshorts'];
-  const TOOL_NAMES = { dashboard: 'the Clip Generator', thumbnails: 'the YouTube Studio' };
-  const gateThisTab = needsPlan && INCLUDED_TOOL_TABS.includes(activeTab);      // included tool, no plan yet
-  const advancedThisTab = billingEnabled && ADVANCED_TOOL_TABS.includes(activeTab); // BYOK-notice tools
-
   const handleProcess = async (data, forceLowQuality = false) => {
-    // Hosted: must be signed in AND on an active plan/trial. Self-host: BYOK keys.
-    if (billingEnabled) {
-      // The billing gate below is unchanged: signed in, then entitled, then the
-      // processing path. The only new thing is the first branch remembering what
-      // the visitor asked for before sending them to sign in, so the resume
-      // effect can hand the exact same request back to this function and let it
-      // fall through the same gates.
-      if (!isSignedIn) { stashPendingJob(data); setShowLogin(true); return; }
-      if (!isManaged) { window.location.hash = '#/pricing'; return; }
-    } else if (keysMissing) {
+    if (keysMissing) {
       setShowKeyModal(true);
       return;
     }
-    // Past every gate, so this request is really running: nothing left to resume.
-    clearPendingJob();
+    setJobId(null);
     setGeminiRetryJob(null);
     setStatus('processing');
     setJobError('');
@@ -924,8 +603,6 @@ function App() {
     setQualityGate(null);
     setProjectState(null);
     setNoSource(false);
-    setPartialJob(null);
-    setFirstVideoJob(false);
 
     try {
       let body;
@@ -947,7 +624,6 @@ function App() {
         layouts: data.layout && data.layout !== 'auto' ? data.layout : null,
         // Set when the user took the quota wall's "clip the first N minutes"
         // offer: the server reserves N minutes and cuts the source to them.
-        max_minutes: data.maxMinutes || null,
         caption_spec: data.captionSpec || null,
         hook_spec: data.hookSpec || null,
         template_id: data.template?.id || null,
@@ -1009,41 +685,11 @@ function App() {
       }
 
       setJobId(resData.job_id);
-      setPartialJob(resData.partial || null);
-      setFirstVideoJob(!!resData.first_video);
       if (data.type === 'thumbnail_session') {
         setProcessingMedia({ type: 'server', payload: `/api/source/${resData.job_id}` });
       }
-      // Minutes are reserved at job start, not at complete.
-      refreshMe();
 
     } catch (e) {
-      if (e instanceof QuotaError) {
-        setStatus('idle');
-        refreshMe();
-        // Trial users hit the trial minute cap → prompt them to activate the plan
-        // now (unlocks full minutes). Active users → offer a top-up.
-        if (me?.status === 'trialing') {
-          setShowTrialUpgrade(true);
-        } else {
-          // The wall can offer the first N minutes of this same submission on
-          // the minutes they have: same data, plus max_minutes.
-          const partial = e.partialMinutes || 0;
-          setTopUpInfo({
-            required: e.minutesRequired,
-            remaining: e.minutesRemaining,
-            partialMinutes: partial,
-            onPartial: partial
-              ? () => {
-                  setShowTopUp(false);
-                  handleProcess({ ...data, maxMinutes: partial }, forceLowQuality);
-                }
-              : null,
-          });
-          setShowTopUp(true);
-        }
-        return;
-      }
       const reason = readableError(e.message);
       setJobError(reason);
       setStatus('error');
@@ -1051,29 +697,8 @@ function App() {
     }
   };
 
-  // Resume the job the visitor started before signing in. Runs on the render
-  // that first sees isSignedIn true — after a magic link or a Google round trip,
-  // i.e. a fresh document — and replays the request through handleProcess, so
-  // the entitlement gate still decides whether it actually runs: an unentitled
-  // account lands on #/pricing with the request still parked, and pays for it
-  // later. `resumedStamp` keeps one parked request from being replayed twice in
-  // the same document (the pricing redirect would otherwise loop on it).
-  const handleProcessRef = useRef(null);
-  const resumedStampRef = useRef(0);
-  useEffect(() => {
-    handleProcessRef.current = handleProcess;
-  });
-  useEffect(() => {
-    if (!billingEnabled || !isSignedIn) return;
-    const pending = peekPendingJob();
-    if (!pending || pending.stamp === resumedStampRef.current) return;
-    resumedStampRef.current = pending.stamp;
-    handleProcessRef.current(pending.data);
-  }, [billingEnabled, isSignedIn]);
-
   const openCommunityHighlightJob = (targetJobId) => {
     if (!targetJobId) return;
-    flushClipState();
     setJobId(targetJobId);
     setStatus('processing');
     setResults(null);
@@ -1081,8 +706,6 @@ function App() {
     setLogTimes([]);
     setQueueInfo(null);
     setJobError('');
-    setPartialJob(null);
-    setFirstVideoJob(false);
     setProcessingMedia({ type: 'server', payload: `/api/source/${targetJobId}` });
     setProjectState(null);
     setNoSource(false);
@@ -1093,7 +716,7 @@ function App() {
   const handleReset = async () => {
     // Save the latest local rendered versions before clearing the active job.
     // If the sync fails, keep the project open so the user can retry safely.
-    if (!billingEnabled && jobId && status === 'complete') {
+    if (jobId && status === 'complete') {
       try {
         await apiJson(`/api/library/projects/${jobId}/sync`, { method: 'POST' });
       } catch (error) {
@@ -1101,7 +724,6 @@ function App() {
         return;
       }
     }
-    flushClipState();
     setStatus('idle');
     setJobId(null);
     setResults(null);
@@ -1112,8 +734,6 @@ function App() {
     setProcessingMedia(null);
     setProjectState(null);
     setNoSource(false);
-    setPartialJob(null);
-    setFirstVideoJob(false);
     setQueueInfo(null);
     setJobError('');
     localStorage.removeItem(SESSION_KEY);
@@ -1152,7 +772,7 @@ function App() {
     if (tutorialLock && id !== 'dashboard') return;
     // Flush the current local job's latest rendered versions into permanent
     // Library storage before the user leaves the project workspace.
-    if (id === 'history' && !billingEnabled && jobId && status === 'complete') {
+    if (id === 'history' && jobId && status === 'complete') {
       try {
         await apiJson(`/api/library/projects/${jobId}/sync`, { method: 'POST' });
       } catch (error) {
@@ -1375,34 +995,12 @@ function App() {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-4 shrink-0">
-            {/* Cloud: minutes meter + account/sign-in. For free users the meter
-                opens the upgrade modal — otherwise the only path to a plan is
-                failing against the quota wall. */}
-            {billingEnabled && isManaged && (
-              <UsageMeter onClick={() => {
-                if (plan === 'free') openUpsell({ source: 'meter' });
-                else { window.location.hash = '#/account'; }
-              }} />
-            )}
-            {billingEnabled && isSignedIn && !isManaged && (
-              <button onClick={() => setShowPlanChoice(true)}
-                className="btn-primary px-4 py-2 text-xs">
-                Choose a plan
-              </button>
-            )}
-            {billingEnabled && !isSignedIn && (
-              <button onClick={() => setShowLogin(true)}
-                className="btn-ghost px-4 py-2 text-xs">
-                Sign in
-              </button>
-            )}
-            {billingEnabled && isSignedIn && <ProfileMenu onUpgrade={isManaged ? openUpsell : null} />}
 
             {/* Hidden below sm: the standing banner underneath already says the
                 same thing, and two warnings in a 360px header is just noise. */}
             {keysMissing && (
               <button
-                onClick={() => (billingEnabled && !isSignedIn ? setShowLogin(true) : goToTab('settings'))}
+                onClick={() => goToTab('settings')}
                 className="badge-warn hover:brightness-125 transition-all hidden sm:inline-flex"
                 title="Configure a Gemini API key"
               >
@@ -1455,11 +1053,6 @@ function App() {
           </div>
         )}
 
-        {/* Included tools (Clip Generator, YouTube Studio): non-blocking trial prompt. */}
-        {gateThisTab && <TrialGate toolName={TOOL_NAMES[activeTab] || 'this'} />}
-
-        {/* Advanced tools (AI Shorts, AI Agent): BYOK fal.ai + ElevenLabs notice. */}
-        {advancedThisTab && <AdvancedBanner needsPlan={needsPlan} onKeys={() => goToTab('settings')} />}
 
         {/* Main Workspace */}
         <div className="flex-1 overflow-hidden relative">
@@ -1498,49 +1091,10 @@ function App() {
               <DesktopUpdaterCard />
               {/* Local desktop installs manage their one-time runtime setup separately
                   from optional model weights. Cloud accounts do not expose local paths. */}
-              {!billingEnabled && <LocalModelSettings />}
+              <LocalModelSettings />
 
-              {isManaged ? (
-                <div className="card p-6 mb-2">
-                  <div className="flex items-center justify-between mb-3">
-                    <div className="flex items-center gap-3">
-                      <div className="w-9 h-9 rounded-input bg-paper3 flex items-center justify-center shrink-0">
-                        <Shield size={16} className="text-brass" />
-                      </div>
-                      <h2 className="text-base font-medium text-ink lowercase">Included in your plan</h2>
-                    </div>
-                    <span className="badge-ok">Managed</span>
-                  </div>
-                  <p className="text-xs text-muted mb-5 leading-relaxed">
-                    Your plan includes the <strong>Clip Generator</strong> and <strong>YouTube Studio</strong>,
-                    fully managed — no API keys required. AI Shorts &amp; dubbing use your own fal.ai / ElevenLabs
-                    keys (below).
-                  </p>
-                </div>
-              ) : billingEnabled ? (
-                <div className="card p-6 mb-2">
-                  <div className="flex items-center justify-between mb-3">
-                    <div className="flex items-center gap-3">
-                      <div className="w-9 h-9 rounded-input bg-paper3 flex items-center justify-center shrink-0">
-                        <Sparkles size={16} className="text-brass" />
-                      </div>
-                      <h2 className="text-base font-medium text-ink lowercase">Choose your plan</h2>
-                    </div>
-                    <span className="badge-ok">Free plan available</span>
-                  </div>
-                  <p className="text-xs text-muted mb-5 leading-relaxed">
-                    Generate shorts with zero setup — no API keys needed. Start free with 20 min/month, or go paid from $12/mo. Cancel anytime.
-                  </p>
-                  <button onClick={() => setShowPlanChoice(true)} className="btn-primary py-2 px-4 text-sm">
-                    <Sparkles size={16} /> Choose a plan
-                  </button>
-                </div>
-              ) : (
-                <>
               <KeyInput onKeySet={setApiKey} savedKey={apiKey} />
 
-                </>
-              )}
 
               <div className="card p-4 sm:p-6 mt-8">
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
@@ -1554,7 +1108,7 @@ function App() {
                 </div>
                 <p className="text-xs text-muted mb-6 leading-relaxed">
                   For <strong>AI Shorts &amp; dubbing</strong> — bring your own key. Translate your clips to different
-                  languages using <strong>ElevenLabs</strong> AI dubbing (billed by ElevenLabs). Not covered by your plan.
+                  languages using <strong>ElevenLabs</strong> AI dubbing (billed by ElevenLabs).
                 </p>
                 <div className="space-y-4">
                   <label className="block text-sm text-muted">ElevenLabs API Key</label>
@@ -1611,8 +1165,7 @@ function App() {
                 </div>
                 <p className="text-xs text-muted mb-6 leading-relaxed">
                   Generate UGC-style videos with AI actors for any product or business using <strong>fal.ai</strong>.
-                  <strong> Not covered by your plan</strong> — bring your own fal.ai + ElevenLabs keys (billed by those
-                  providers, ~$0.65-2 per video). Your plan still covers the AI script &amp; orchestration.
+                   Bring your own fal.ai and ElevenLabs keys; those providers may charge for usage.
                 </p>
                 <div className="space-y-4">
                   <label className="block text-sm text-muted">fal.ai API Key</label>
@@ -1785,20 +1338,6 @@ function App() {
                   </span>
                 </div>
 
-                {/* Trimmed run: say it while it renders, not only once the
-                    clips land, so the shorter result is no surprise. */}
-                {status === 'processing' && partialJob && plan === 'free' && isManaged && (
-                  <button
-                    onClick={() => openUpsell({ source: 'partial_processing', partialJob })}
-                    className="mb-4 w-full text-left rounded-card border border-brass/40 bg-brass/5 px-4 py-3 text-sm hover:border-brass transition-colors"
-                  >
-                    <span className="text-ink">Clipping the first {partialJob.processed_minutes} of {partialJob.total_minutes} minutes with your free minutes.</span>{' '}
-                    <span className="text-brass font-medium">Clip the whole video →</span>
-                  </button>
-                )}
-
-                {/* Waiting in line: say where and for how long, and that paid
-                    plans go first (they do: plan priority in the job queue). */}
                 {status === 'processing' && queueInfo && (
                   <div className="mb-4 rounded-card border border-brass/40 bg-brass/5 px-4 py-3 text-sm">
                     <p className="text-ink">
@@ -1806,14 +1345,6 @@ function App() {
                         ? 'You are next in line. Starting in a moment…'
                         : <>You are <b>#{queueInfo.position}</b> in line · about <b>{Math.max(1, Math.round(queueInfo.eta_seconds / 60))} min</b></>}
                     </p>
-                    {billingEnabled && !['starter', 'creator', 'pro'].includes(plan) && queueInfo.ahead > 0 && (
-                      <button
-                        onClick={() => { if (isManaged) openUpsell({ source: 'queue' }); else setShowPlanChoice(true); }}
-                        className="mt-2 text-xs lowercase text-brass hover:underline"
-                      >
-                        paid plans skip the line →
-                      </button>
-                    )}
                   </div>
                 )}
 
@@ -1888,7 +1419,7 @@ function App() {
                         {results.clips.length} Clips
                       </span>
                     )}
-                    {results?.cost_analysis && !isManaged && (
+                    {results?.cost_analysis && (
                       <span className="readout bg-paper3 px-2.5 py-1 rounded-full" title={`Input: ${results.cost_analysis.input_tokens} | Output: ${results.cost_analysis.output_tokens}`}>
                         GEMINI · ${results.cost_analysis.total_cost.toFixed(5)}
                       </span>
@@ -1926,42 +1457,7 @@ function App() {
 
                 {status === 'complete' && results?.clips?.length > 0 && (
                   <div className="mb-2 space-y-2">
-                    {/* Partial job: the clips on screen come from the first N
-                        minutes only. Say so, and sell the rest of the video. */}
-                    {partialJob && (
-                      <button
-                        onClick={() => openUpsell({ source: 'partial_banner', partialJob })}
-                        className="w-full text-left px-3 py-2.5 rounded-input bg-paper3 border border-brass/40 hover:border-brass text-sm transition-colors"
-                      >
-                        <span className="text-ink">These clips come from the first {partialJob.processed_minutes} of {partialJob.total_minutes} minutes.</span>{' '}
-                        <span className="text-brass font-medium">Clip the whole video →</span>
-                      </button>
-                    )}
-                    {/* Peak-moment upsell: they just SAW their clips — sell while
-                        they're proud of the result, before asking for stars. */}
-                    {firstVideoJob && !partialJob && (
-                      <button
-                        onClick={() => openUpsell({ source: 'first_video_banner' })}
-                        className="w-full text-left px-3 py-2.5 rounded-input bg-paper3 border border-brass/40 hover:border-brass text-sm transition-colors"
-                      >
-                        <span className="text-ink">Your first video is on us: we clipped all of it.</span>{' '}
-                        <span className="text-muted">That used this month's free minutes.</span>{' '}
-                        <span className="text-brass font-medium">Keep clipping →</span>
-                      </button>
-                    )}
-                    {plan === 'free' && !partialJob && !firstVideoJob && (
-                      <button
-                        onClick={() => openUpsell({ source: 'results_banner' })}
-                        className="w-full text-left px-3 py-2.5 rounded-input bg-paper3 border border-brass/40 hover:border-brass text-sm transition-colors"
-                      >
-                        <span className="text-ink">Like these clips?</span>{' '}
-                        <span className="text-muted">Upgrade and these exact clips lose the watermark on the spot, and stay for good.</span>{' '}
-                        <span className="text-brass font-medium">Remove the watermark →</span>
-                      </button>
-                    )}
-                    {/* Self-host only: cloud archives clips to the video library,
-                        here they really are gone once the retention sweep runs. */}
-                    {!billingEnabled && jobRetentionSeconds > 0 && (
+                    {jobRetentionSeconds > 0 && (
                       <div className="px-3 py-2.5 rounded-input bg-paper3 border border-paper3 text-sm">
                         <span className="text-ink">Temporary working files are kept for {formatRetention(jobRetentionSeconds)}.</span>{' '}
                         <span className="text-muted">Completed clips and captions are archived in your local Library. Original footage is retained only when you enable it in Library settings.</span>
@@ -1981,13 +1477,9 @@ function App() {
                           jobId={jobId}
                           onEditClip={(index) => setEditingClip(index)}
                           onReframeClip={(index) => setReframingClip(index)}
-                          onUpgrade={isManaged ? openUpsell : null}
                           initialState={projectState?.clips?.find((c) => c.index === i) || null}
-                          onStateChange={handleClipStateChange}
-                          durable={durableClips[i]}
                           geminiApiKey={apiKey}
                           elevenLabsKey={elevenLabsKey}
-                          isManaged={isManaged}
                           onPlay={(time) => handleClipPlay(time)}
                           onPause={handleClipPause}
                           onBulkSubtitle={handleBulkSubtitles}
@@ -2056,7 +1548,7 @@ function App() {
       >
         <div className="space-y-4">
           <p className="text-sm text-muted">
-            Add a <strong className="text-ink2">Gemini</strong> API key to create clips. An Upload-Post key is only needed if you choose to publish clips.
+            Add a <strong className="text-ink2">Gemini</strong> API key to create clips.
           </p>
 
           {/* Gemini block */}
@@ -2135,9 +1627,7 @@ function App() {
           onReframed={handleClipRerendered}
         />
       )}
-      {showLogin && <LoginModal onClose={() => setShowLogin(false)} queued={typeof peekPendingJob()?.data?.payload === 'string'} />}
-      {showSurvey && <OnboardingSurvey onDone={() => setSurveyDone(true)} />}
-      {tutorialPhase && !showSurvey && (
+      {tutorialPhase && (
         <ClipTutorial
           phase={tutorialPhase}
           jobStatus={status}
@@ -2145,36 +1635,6 @@ function App() {
           onStart={startTutorial}
           onSkip={skipTutorial}
           onDismissCelebrate={finishTutorial}
-        />
-      )}
-      {showPlanChoice && <PlanChoiceModal onClose={() => setShowPlanChoice(false)} />}
-      {showWmNotice && (
-        <WatermarkModal
-          source="results"
-          jobId={jobId}
-          previewSrc={results?.clips?.[0]?.video_url ? getApiUrl(results.clips[0].video_url) : null}
-          onUpgrade={openUpsell}
-          onClose={() => setShowWmNotice(false)}
-        />
-      )}
-      {showTopUp && (
-        <TopUpModal
-          onClose={() => setShowTopUp(false)}
-          required={topUpInfo.required}
-          remaining={topUpInfo.remaining}
-          partialMinutes={topUpInfo.partialMinutes}
-          onPartial={topUpInfo.onPartial}
-          context={topUpInfo.context || 'wall'}
-          source={topUpInfo.source}
-          highlight={topUpInfo.highlight}
-          partialJob={topUpInfo.partialJob}
-        />
-      )}
-      {showTrialUpgrade && (
-        <TrialUpgradeModal
-          plan={plan}
-          onActivated={refreshMe}
-          onClose={() => setShowTrialUpgrade(false)}
         />
       )}
     </div>

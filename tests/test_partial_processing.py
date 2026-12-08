@@ -22,12 +22,6 @@ def _post_process(json_body):
     return asyncio.run(_do())
 
 
-def _get_status(job_id):
-    async def _do():
-        transport = httpx.ASGITransport(app=app_module.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            return await client.get(f"/api/status/{job_id}")
-    return asyncio.run(_do())
 
 
 @pytest.fixture()
@@ -41,45 +35,23 @@ def dirs(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "jobs", {})
     monkeypatch.setattr(app_module, "job_queue", asyncio.PriorityQueue())
 
+    async def allow_test_url(url):
+        return url
+
+    # URL rules have independent negative tests; these cases exercise the next stage.
+    monkeypatch.setattr(app_module, "_validate_source_url", allow_test_url)
+
     async def _probe(url):
         return {"max_height": 1080, "duration": 45 * 60}
     monkeypatch.setattr(app_module, "_probe_youtube_quality", _probe)
     return out_root, up_root
 
 
-def _stub_reservation(monkeypatch, partial):
-    seen = {}
-
-    async def _reserve(request, url, input_path, job_id, max_minutes=None):
-        seen["max_minutes"] = max_minutes
-        return 7, 1, "res-1", "free", partial
-    monkeypatch.setattr(app_module, "reserve_process_minutes", _reserve)
-    return seen
 
 
-def test_max_minutes_reaches_the_reservation_and_the_job(dirs, monkeypatch):
-    out_root, _ = dirs
-    partial = {"processed_minutes": 20, "total_minutes": 45}
-    seen = _stub_reservation(monkeypatch, partial)
-    resp = _post_process({"url": "https://www.youtube.com/watch?v=long",
-                          "acknowledged": True, "max_minutes": 20})
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert seen["max_minutes"] == 20
-    assert body["partial"] == partial
-    job = app_module.jobs[body["job_id"]]
-    assert job["env"]["MAX_SOURCE_MINUTES"] == "20"
-    assert job["partial"] == partial
-    # The status poll carries it, so the dashboard can label the clips.
-    assert _get_status(body["job_id"]).json()["partial"] == partial
-    # And the resume manifest, so a redeploy mid-job does not re-run the
-    # whole 45 minutes on a 20-minute reservation.
-    manifest = json.load(open(os.path.join(out_root, body["job_id"], app_module._RESUME_FILE)))
-    assert manifest["partial"] == partial
 
 
 def test_whole_video_job_is_untouched(dirs, monkeypatch):
-    _stub_reservation(monkeypatch, None)
     resp = _post_process({"url": "https://www.youtube.com/watch?v=ok", "acknowledged": True})
     assert resp.status_code == 200
     job = app_module.jobs[resp.json()["job_id"]]

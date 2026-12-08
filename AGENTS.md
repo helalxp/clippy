@@ -9,7 +9,10 @@ The canonical project, architecture, branch, development, and safety guide is **
 4. Preserve existing functionality and user data. Never reset, clean, force-push, overwrite local changes, or delete documentation without explicit approval.
 5. Run relevant tests/builds and report exact results. Never claim an unrun test passed.
 
-## Branch-specific note
-This branch contains the Windows-native migration work. The desktop shell is a scaffold, not proof of a completed production installer. Follow the migration status and exit criteria in `CLIPPY_MASTER.md`.
+## Local development
+
+The Windows desktop installer is the supported distribution. Use an isolated worktree
+for changes; preserve user data and do not push or start hosted services without approval.
+Use the current desktop guide for development and release verification.
 
 Keep this file short. Put durable project-wide guidance in `CLIPPY_MASTER.md`, not in competing agent instruction files.

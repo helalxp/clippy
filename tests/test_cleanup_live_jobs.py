@@ -132,7 +132,6 @@ def test_render_protection_released_only_after_archive(disk, monkeypatch, archiv
     (d / "clip.mp4").write_bytes(b"clip")
     marker = d / app_module._UNARCHIVED_JOB_MARKER
     app_module.jobs["job"] = {"status": "queued", "logs": []}
-    monkeypatch.setattr(app_module, "BILLING_ENABLED", False)
     monkeypatch.setattr(app_module, "_update_community_candidate_generation", lambda *args: None)
     monkeypatch.setattr(app_module, "_clips_actually_rendered", lambda *args: ([{"video_url": "clip.mp4"}], 0))
 
@@ -162,7 +161,6 @@ def test_sync_retries_marked_job_even_if_library_reports_no_changes(disk, monkey
     marker = d / app_module._UNARCHIVED_JOB_MARKER
     marker.touch()
     app_module.jobs["job"] = {"status": "completed", "output_dir": str(d)}
-    monkeypatch.setattr(app_module, "BILLING_ENABLED", False)
     library = types.SimpleNamespace(is_deleted=lambda _: False, needs_sync=lambda *args: False)
     monkeypatch.setattr(app_module, "local_library", library)
 
@@ -185,7 +183,6 @@ def test_requested_source_retention_keeps_protection_until_retry(disk, monkeypat
     marker.touch()
     source = _upload(up, "job")
     app_module.jobs["job"] = {"status": "completed", "output_dir": str(d)}
-    monkeypatch.setattr(app_module, "BILLING_ENABLED", False)
     library = types.SimpleNamespace(is_deleted=lambda _: False, needs_sync=lambda *args: False)
     monkeypatch.setattr(app_module, "local_library", library)
     library.archive_job = lambda *args: {"source_video": {"retention_requested": True, "retained": False}}

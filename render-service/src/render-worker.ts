@@ -3,7 +3,7 @@ import path from "node:path";
 import { ensureOutputDirectory, resolveJobOutputDirectory, resolveOutputDirectory } from "./paths.js";
 import { selectComposition, renderMedia } from "@remotion/renderer";
 import { getBundleLocation } from "./bundle.js";
-import { renderJobs } from "./server.js";
+import { completeRenderJob, renderJobs } from "./render-jobs.js";
 
 export interface RenderParams {
   renderId: string;
@@ -97,5 +97,7 @@ export async function executeRender(params: RenderParams): Promise<void> {
     job.error = err instanceof Error ? err.message : String(err);
 
     console.error(`[render-worker] Render ${renderId} failed:`, err);
+  } finally {
+    completeRenderJob(job);
   }
 }

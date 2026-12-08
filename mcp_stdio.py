@@ -6,11 +6,7 @@ newline-delimited JSON-RPC from stdin, hands each message to
 through the identical in-process path (``call_tool`` -> httpx ASGITransport ->
 this app), so stdio and HTTP can never answer differently.
 
-Why it exists: some hosts only launch MCP servers as a subprocess (Glama's
-Dockerfile deployments wrap a stdio command, and a local client that would
-rather not run a web server can do
-``claude mcp add openshorts -- python mcp_stdio.py``). The hosted endpoint at
-mcp.openshorts.app stays the HTTP one.
+Local clients can use stdio without running a web server.
 
 Two things this transport has to get right:
 
@@ -28,10 +24,15 @@ import sys
 
 # Must happen before importing app: import-time prints would land on stdout.
 _PROTOCOL_OUT = sys.stdout
+_PROTOCOL_OUT.reconfigure(encoding="utf-8")
+sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout = sys.stderr
 
 from starlette.requests import Request  # noqa: E402
 
+# Bundled Windows Python may put the installed app ahead of this checkout.
+# Keep both transports bound to the same source tree.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import app as app_module  # noqa: E402
 import mcp_server  # noqa: E402
 
@@ -43,7 +44,6 @@ _ENV_HEADERS = {
         if os.environ.get("OPENSHORTS_API_KEY") else None
     ),
     "x-gemini-key": lambda: os.environ.get("GEMINI_API_KEY"),
-    "x-upload-post-key": lambda: os.environ.get("UPLOAD_POST_API_KEY"),
 }
 
 
@@ -80,6 +80,10 @@ def _write(response: dict) -> None:
 
 async def _stdin_lines():
     """Yield stdin lines without blocking the loop (tool calls run for minutes)."""
+    if sys.platform == "win32":
+        while line := await asyncio.to_thread(sys.stdin.readline):
+            yield line
+        return
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)

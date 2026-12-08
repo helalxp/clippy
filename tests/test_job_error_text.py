@@ -10,11 +10,6 @@ import pytest
 # app pulls in dotenv/fastapi/cloud at import time; the minimal CI env lacks
 # them, so skip there. Runs fully in the container/local where deps exist.
 app = pytest.importorskip("app")
-from cloud.alerts import _classify_failure
-
-
-def _classify(logs):
-    return _classify_failure(app._job_error_text(logs))
 
 
 def test_gemini_blip_is_not_blamed_on_ffmpeg():
@@ -29,7 +24,7 @@ def test_gemini_blip_is_not_blamed_on_ffmpeg():
         "Analyzing Scenes:   0%|          | 0/67 [00:00<?, ?it/s]",
         "Process failed with exit code 1",
     ]
-    assert _classify(logs) == "gemini"
+    assert "Gemini returned an empty response body" in app._job_error_text(logs)
 
 
 def test_download_failure_survives_trailing_noise():
@@ -40,7 +35,7 @@ def test_download_failure_survives_trailing_noise():
         "🗑️  Cleaned up downloaded video.",
         "⏱️  Total execution time: 12.00s",
     ]
-    assert _classify(logs) == "youtube download"
+    assert "YOUTUBE DOWNLOAD FAILED" in app._job_error_text(logs)
 
 
 def test_silent_upload_reports_no_audio():
@@ -49,7 +44,7 @@ def test_silent_upload_reports_no_audio():
         "❌ NO_AUDIO: This video has no audio track.",
         "Process failed with exit code 1",
     ]
-    assert _classify(logs) == "no audio"
+    assert "NO_AUDIO" in app._job_error_text(logs)
 
 
 def test_falls_back_to_tail_when_nothing_looks_like_an_error():

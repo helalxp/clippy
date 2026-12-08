@@ -572,7 +572,7 @@ def present_in_scene(video_path, box, start_f, end_f, samples=3, *, faces_only=F
 MAX_CAMERA_RATIO = 0.40
 
 
-def _gameplay_cover_crop(orig_w, orig_h, out_w, panel_h, box):
+def _gameplay_cover_crop(orig_w, orig_h, out_w, panel_h):
     # Preserve the full source height. The camera box must never cause a
     # second zoom that cuts off the top or bottom of the gameplay.
     width = max(2, min(orig_w, round(orig_h * out_w / panel_h))) // 2 * 2
@@ -630,7 +630,7 @@ def inset_filtergraph(orig_w, orig_h, out_w, out_h, box, camera_ratio=None, came
             camera_y += out_h - cam_h
         panel_h = out_h - cam_h
         if content_fit == 'cover':
-            gw, gh, gx, gy = _gameplay_cover_crop(orig_w, orig_h, out_w, panel_h, (x, y, w, h))
+            gw, gh, gx, gy = _gameplay_cover_crop(orig_w, orig_h, out_w, panel_h)
             screen_y = cam_h if camera_on_top else 0
             return (
                 f"[0:v]split=3[bga][sa][ca];"

@@ -1,13 +1,8 @@
 import os
 
-# Set this before importing modules that may load .env themselves. python-dotenv
-# does not overwrite an existing environment value, so stale BILLING_ENABLED=1
-# in a developer .env cannot turn the managed desktop runtime into hosted mode.
 _DESKTOP_MODE = (
     os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in ("1", "true", "yes")
 )
-if _DESKTOP_MODE:
-    os.environ["BILLING_ENABLED"] = "0"
 import logging
 import generation_retry
 import llm_backend
@@ -134,15 +129,6 @@ REFERENCE_TEMPLATES_DIR = str(reference_templates.root())
 MAX_CONCURRENT_JOBS = int(os.environ.get("MAX_CONCURRENT_JOBS", "5"))
 MAX_FILE_SIZE_MB = 2048  # 2GB limit
 
-# How TikTok receives our uploads. MEDIA_UPLOAD lands the video in the user's
-# TikTok drafts so they finish the post inside TikTok's own editor; DIRECT_POST
-# publishes straight to their feed, which is Upload-Post's default.
-#
-# Drafts are the safer default for an automated pipeline: nothing reaches an
-# audience without the account owner seeing it first, and TikTok's own editor is
-# where covers, sounds and hashtags actually get chosen. The UI must say so —
-# a user who expects a published post and finds a draft will read it as a bug.
-TIKTOK_POST_MODE = os.environ.get("TIKTOK_POST_MODE", "MEDIA_UPLOAD").strip()
 # Ceiling for the working directory once it lives on a persistent volume: the
 # age-based sweep alone can't stop a burst of long videos from filling the disk.
 # 0 disables the cap.
@@ -206,20 +192,8 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-# Hosted billing is retired; retained branches are awaiting removal.
-def _billing_enabled_from_env(environ=None):
-    """Hosted billing is retired; inherited settings cannot reactivate it."""
-    return False
-
-
-BILLING_ENABLED = _billing_enabled_from_env()
-
-# Job/file retention (issue #46). Self-host defaults to 24h: the 1h sweep kept
-# deleting finished projects under users who never touched their env, and the
-# OUTPUT_MAX_GB / UPLOADS_MAX_GB caps below already bound the disk. Cloud keeps
-# the tight default because clips are archived to R2 as soon as a job finishes.
 JOB_RETENTION_SECONDS = int(
-    os.environ.get("JOB_RETENTION_SECONDS", "3600" if BILLING_ENABLED else "86400")
+    os.environ.get("JOB_RETENTION_SECONDS", "86400")
 )
 # The retained download of a URL job (--keep-original) is the one artifact that
 # is a full copy of someone else's video rather than something we made, so it
@@ -232,41 +206,9 @@ JOB_RETENTION_SECONDS = int(
 SOURCE_RETENTION_SECONDS = int(
     os.environ.get("SOURCE_RETENTION_SECONDS", str(JOB_RETENTION_SECONDS))
 )
-# Force full pipeline logs to the client even under billing (local debugging).
-DEBUG_LOGS = os.environ.get("DEBUG_LOGS", "").lower() in ("1", "true", "yes")
-
-cloud = None
-managed_keys = None
-_metering = None
-_cloud_config = None
-_alerts = None
-
-
-async def get_current_user_optional(request: Request):
-    return None
-
-
-async def _user_from_request(request: Request):
-    """Load the authenticated cloud user (or None). Cheap indexed lookup."""
-    return await get_current_user_optional(request)
-
-
 async def resolve_gemini(request: Request) -> Optional[str]:
     """Resolve the local Gemini key from the request or environment."""
     return request.headers.get("X-Gemini-Key") or os.environ.get("GEMINI_API_KEY")
-
-
-async def resolve_upload_post(request: Request, body_key: Optional[str] = None):
-    """Resolve a local key for the deferred standalone thumbnail integration."""
-    key = request.headers.get("X-Upload-Post-Key") or body_key or os.environ.get("UPLOAD_POST_API_KEY")
-    return key, None
-
-
-def upgrade_url(src: str = "api", plan: str = "starter") -> str:
-    """Pricing link that opens the plan's checkout (after sign-in if needed).
-
-    `src` tags the checkout events with where the link was handed out."""
-    return f"{_cloud_config.settings.frontend_url}/#/pricing?plan={plan}&src={src}"
 
 
 def request_uses_api_key(request: Request) -> bool:
@@ -277,85 +219,9 @@ def request_uses_api_key(request: Request) -> bool:
     return token.startswith("osk_") or request.headers.get("X-API-Key", "").startswith("osk_")
 
 
-def payment_required(error: str, message: str, **extra) -> HTTPException:
-    """402 an AI agent can act on: ``upgrade_url`` plus the same link inside
-    ``message``, since MCP clients and SDKs often surface only the message."""
-    url = upgrade_url()
-    return HTTPException(status_code=402, detail={
-        "error": error,
-        "message": f"{message} Ask the user to choose a plan here: {url}",
-        "upgrade_url": url,
-        **extra,
-    })
-
-
 def gemini_missing_error():
-    """The right 4xx when no Gemini key could be resolved.
-
-    402 for a signed-in-but-not-entitled cloud user (needs a plan); 400 otherwise
-    (BYOK header simply missing).
-    """
-    if BILLING_ENABLED:
-        return payment_required(
-            "no_plan", "This action needs an active OpenShorts plan (or the user's own API key).")
     return HTTPException(status_code=400, detail="Missing X-Gemini-Key header")
 
-
-async def reserve_process_minutes(request, url, input_path, job_id, max_minutes=None):
-    """Local jobs use the regular queue and do not reserve hosted quota."""
-    return None, 2, None, None, None
-
-
-async def reserve_managed_action(request, minutes, job_id, job_type):
-    """Local editing actions do not reserve hosted quota."""
-    return None
-
-
-async def require_managed_entitlement(request):
-    """Gate a managed compute endpoint that doesn't resolve a Gemini key itself.
-
-    Some endpoints (subtitle/hook FFmpeg re-encodes, render proxy, the thumbnail
-    upload that kicks off a YouTube download + Whisper) do expensive server work
-    without ever calling ``resolve_gemini``, so nothing was stopping an anonymous
-    or non-entitled caller from driving unbounded compute in cloud mode. In cloud
-    mode this rejects them with 402; it's a no-op for self-host (BILLING off).
-    """
-    if not BILLING_ENABLED:
-        return None
-    user = await _user_from_request(request)
-    if not managed_keys.has_active_entitlement(user):
-        raise gemini_missing_error()
-    return user
-
-
-async def _owner_id(request):
-    """The authenticated cloud user's id to stamp on a new job/session, or None
-    for self-host / BYOK / anonymous (BILLING off → nothing to scope)."""
-    if not BILLING_ENABLED:
-        return None
-    user = await _user_from_request(request)
-    return user.id if user else None
-
-
-async def _assert_job_owner(request, record):
-    """Cloud multi-tenant guard: reject unless the caller owns this in-memory
-    job/session record.
-
-    No-op for self-host (BILLING off) and for records with no owner stamped
-    (BYOK / self-host jobs never set ``user_id``). Returns 404 rather than 403 so
-    a non-owner can't even confirm the id exists. UUID ids already make these
-    stores hard to enumerate; this closes the gap for a shared/leaked id.
-    """
-    if not BILLING_ENABLED:
-        return
-    owner = record.get("user_id") if isinstance(record, dict) else None
-    if owner is None:
-        return
-    user = await _user_from_request(request)
-    # Compare as strings: live jobs store a uuid.UUID, but jobs recovered from
-    # the .owner sidecar store its string form — UUID != str is always True.
-    if user is None or str(user.id) != str(owner):
-        raise HTTPException(status_code=404, detail="Not found")
 
 # Application State
 # PriorityQueue holds (priority, seq, job_id). Lower priority dispatches first:
@@ -366,7 +232,6 @@ job_queue = asyncio.PriorityQueue()
 _job_seq = itertools.count()
 jobs: Dict[str, Dict] = {}
 thumbnail_sessions: Dict[str, Dict] = {}
-publish_jobs: Dict[str, Dict] = {}  # {publish_id: {status, result, error}}
 # Semester to limit concurrency to MAX_CONCURRENT_JOBS
 concurrency_semaphore = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 
@@ -666,27 +531,8 @@ def _strip_burned_hook(output_dir, filename):
 
 
 async def _deliver(request, job_id, filename):
-    """The name to serve for a freshly derived clip file: the file itself, or
-    on the free plan its ``wm_`` copy (``main.mark_delivery``).
-
-    Decided from the caller's plan right now, not from the job's flag: the
-    flag is lost on a restart/restore, and a user who upgraded mid-session
-    must get clean files from their next edit on. Self-host never marks."""
-    if not BILLING_ENABLED:
-        return filename
-    user = await _user_from_request(request)
-    if user is None or user.plan != "free":
-        return filename
-    output_dir = os.path.join(OUTPUT_DIR, job_id)
-    # Only jobs the pipeline rendered under this scheme (marker file). A job
-    # from before it has the mark burned into its canonical, so every
-    # derivative already carries one and a copy would stack a second.
-    if not watermarked.job_is_marked(output_dir):
-        return filename
-    import main as _main
-    marked = await asyncio.get_event_loop().run_in_executor(
-        None, _main.mark_delivery, os.path.join(output_dir, filename))
-    return os.path.basename(marked)
+    """Return the existing local delivery filename without a hosted plan lookup."""
+    return filename
 
 
 def _media_guard(path: str) -> bool:
@@ -1449,8 +1295,6 @@ def _resume_interrupted_jobs() -> set:
 
 def _mark_community_library_project_failed(job_id: str, candidate_id: str | None = None) -> None:
     """Keep Local Library state aligned when a candidate handoff never queues."""
-    if BILLING_ENABLED:
-        return
     try:
         local_library.update_project_status(job_id, "failed")
     except Exception as error:
@@ -1976,11 +1820,10 @@ async def run_job_wrapper(job_id):
          print(f"❌ Job wrapper error {job_id}: {e}")
          if job and job.get("status") not in ("completed", "failed"):
              job["status"] = "failed"
-             if not BILLING_ENABLED:
-                 try:
-                     local_library.update_project_status(job_id, "failed")
-                 except Exception:
-                     pass
+             try:
+                 local_library.update_project_status(job_id, "failed")
+             except Exception:
+                 pass
     finally:
         if interrupted or (_stopping and job and job.get('status') != 'completed'):
             _running_jobs.discard(job_id)
@@ -1991,11 +1834,10 @@ async def run_job_wrapper(job_id):
                 raise asyncio.CancelledError()
             return
         if _should_auto_retry(job):
-            if not BILLING_ENABLED:
-                try:
-                    local_library.update_project_status(job_id, "queued")
-                except Exception:
-                    pass
+            try:
+                local_library.update_project_status(job_id, "queued")
+            except Exception:
+                pass
             _schedule_auto_retry(job_id, job)
             _update_community_candidate_generation(job_id, "queued")
             _running_jobs.discard(job_id)
@@ -2177,22 +2019,6 @@ async def _webhook_clip_entries(job_id, job):
             "title": clip.get('title') or clip.get('video_title_for_youtube_short'),
             "video_url": f"{base}{rel}" if rel.startswith("/") and base else rel,
         })
-    if BILLING_ENABLED and job.get('user_id'):
-        try:
-            from sqlalchemy import select as _select
-            from cloud.database import session as cloud_session
-            from cloud.models import UserVideo
-            from cloud import storage as _storage
-            async with cloud_session() as s:
-                vids = list((await s.execute(
-                    _select(UserVideo).where(UserVideo.job_id == job_id)
-                )).scalars())
-            for v in vids:
-                if v.clip_index is not None and v.clip_index < len(entries):
-                    entries[v.clip_index]["download_url"] = _storage.presigned_get(
-                        v.r2_key, expires=24 * 3600)
-        except Exception as e:
-            print(f"⚠️ Webhook R2 links failed for {job_id}: {e}")
     return entries
 
 
@@ -2256,8 +2082,7 @@ async def lifespan(app: FastAPI):
     # Rehydrate finished jobs from disk before serving (survives restarts).
     _recover_jobs_from_disk()
     # Resume local reference-analysis jobs interrupted by a desktop restart.
-    if not BILLING_ENABLED:
-        _resume_template_analysis_jobs()
+    _resume_template_analysis_jobs()
     # Re-enqueue jobs that were mid-processing when we stopped (redeploy). Their
     # reservations must survive the orphan sweep so the resumed run can settle them.
     _resume_interrupted_jobs()
@@ -2472,11 +2297,9 @@ class _MaintenanceQuiescenceMiddleware:
 
 app.add_middleware(_MaintenanceQuiescenceMiddleware)
 
-# Cloud mode uses its configured web origins. The installed desktop build only
+# The installed desktop build only
 # accepts its own Tauri origins; the Vite origin is allowed for native dev.
-if BILLING_ENABLED:
-    _allowed_frontend_origins = cloud.settings.allowed_origins
-elif _DESKTOP_API_TOKEN:
+if _DESKTOP_API_TOKEN:
     _allowed_frontend_origins = [
         "http://tauri.localhost",
         "https://tauri.localhost",
@@ -2540,21 +2363,6 @@ def _scrub_secrets(line: str) -> str:
     return _CREDENTIAL_URL_RE.sub(r'\1***:***@', line)
 
 
-# Cloud users don't need (and shouldn't see) implementation details: the ingest
-# plumbing (proxy / downloader / cookies) OR which AI model powers it, token
-# usage and cost. These are dropped from the client view even when the line is
-# emoji-prefixed. Never applied under DEBUG_LOGS (local dev sees everything).
-_SENSITIVE_LOG_RE = re.compile(
-    # Ingest plumbing
-    r'proxy|yt[-_ ]?dlp|youtube-?dl|cookie|residential|po[_ ]?token'
-    r'|player_client|extractor|\bdownload|descarg'
-    # AI model / provider / cost / pipeline internals
-    r'|gemini|openai|anthropic|\bflash\b|\bmodel\b|token|thinking'
-    r'|\bcost\b|\$\s*[0-9]|scoring window|shortlist',
-    re.IGNORECASE,
-)
-
-
 class _TimedLog(list):
     """A job's log lines plus the time each one arrived (``.times``).
 
@@ -2581,11 +2389,8 @@ def _visible_logs_timed(logs):
     times = getattr(logs, "times", None)
     if times is not None and len(times) != len(logs):
         times = None
-    if not BILLING_ENABLED or DEBUG_LOGS:
-        return list(logs), list(times) if times is not None else None
-    from log_view import friendly_logs_timed
-    pairs = friendly_logs_timed(logs, times)
-    return [p[0] for p in pairs], ([p[1] for p in pairs] if times is not None else None)
+
+    return list(logs), list(times) if times is not None else None
 
 
 def enqueue_output(out, job_id):
@@ -2649,22 +2454,18 @@ async def run_job(job_id, job_data):
     
     jobs[job_id]['status'] = 'processing'
     _update_community_candidate_generation(job_id, "processing")
-    if not BILLING_ENABLED:
-        try:
-            local_library.update_project_status(job_id, "processing")
-        except Exception as library_error:
-            print(f"⚠️ Could not update Library status for {job_id}: {library_error}")
+    try:
+        local_library.update_project_status(job_id, "processing")
+    except Exception as library_error:
+        print(f"⚠️ Could not update Library status for {job_id}: {library_error}")
     jobs[job_id]['logs'].append("Job started by worker.")
     print(f"🎬 [run_job] Executing command for {job_id}: {' '.join(cmd)}")
     
     try:
-        if not BILLING_ENABLED:
-            # Establish protection before the renderer can create any clips.
-            # If this fails, do not start work whose output could be swept.
-            marker = os.path.join(output_dir, _UNARCHIVED_JOB_MARKER)
-            if not os.path.isfile(marker):
-                with open(marker, 'x'):
-                    pass
+        marker = os.path.join(output_dir, _UNARCHIVED_JOB_MARKER)
+        if not os.path.isfile(marker):
+            with open(marker, 'x'):
+                pass
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -2780,7 +2581,7 @@ async def run_job(job_id, job_data):
             # Local desktop Library: archive successful deliverables before the
             # temporary job workspace can expire. Source retention is OFF by
             # default and must never move/delete the user's original input.
-            if not BILLING_ENABLED and jobs[job_id].get('status') != 'failed':
+            if jobs[job_id].get('status') != 'failed':
                 try:
                     archived = _archive_local_job(
                         job_id, output_dir, job_data, jobs[job_id].get('result'),
@@ -2815,7 +2616,7 @@ async def run_job(job_id, job_data):
         # inside a yt-dlp/httpx error) — scrub before it reaches client logs.
         jobs[job_id]['logs'].append(_scrub_secrets(f"Execution error: {str(e)}"))
 
-    if not BILLING_ENABLED and jobs.get(job_id, {}).get('status') == 'failed':
+    if jobs.get(job_id, {}).get('status') == 'failed':
         try:
             local_library.update_project_status(job_id, "failed")
         except Exception as library_error:
@@ -2956,12 +2757,10 @@ async def health_ready():
 async def get_config():
     return {
         "youtubeUrlEnabled": not DISABLE_YOUTUBE_URL,
-        "billingEnabled": BILLING_ENABLED,
-        "googleAuthEnabled": bool(BILLING_ENABLED and cloud.settings.google_auth_enabled),
         "jobRetentionSeconds": JOB_RETENTION_SECONDS,
-        # Self-host only: tells the dashboard the Gemini key is optional
+        # A configured local model makes the Gemini key optional
         # because the moment picker runs on an OpenAI-compatible server.
-        "localLlm": None if BILLING_ENABLED else llm_backend.describe(),
+        "localLlm": (llm_backend.describe()),
         "firstRun": not is_first_run(),
         "userModelSize": get_user_model_size(),
         "userGpuMode": get_user_gpu_mode(),
@@ -3046,13 +2845,8 @@ async def _quality_gate(url: str, force_low: bool):
     return None
 
 
-async def _drop_unstarted_job(reservation_id, job_output_dir):
-    """Undo a submission refused after its minutes were reserved."""
-    if reservation_id:
-        try:
-            await _metering.release_reservation(reservation_id)
-        except Exception as e:
-            print(f"⚠️ Could not release reservation {reservation_id}: {e}")
+def _drop_unstarted_job(job_output_dir):
+    """Remove the workspace for a submission that did not reach the queue."""
     shutil.rmtree(job_output_dir, ignore_errors=True)
 
 
@@ -3123,9 +2917,7 @@ def _upload_url_base(request):
 @app.post("/api/uploads")
 async def create_upload(request: Request):
     """Reserve an upload slot. Body (JSON, optional): {"filename": "..."}."""
-    user_id = await _owner_id(request)
-    if BILLING_ENABLED and user_id is None:
-        raise HTTPException(status_code=401, detail="Sign in or use an API key to upload")
+    user_id = None
     try:
         body = await request.json()
     except Exception:
@@ -3188,7 +2980,7 @@ async def put_upload(upload_id: str, request: Request):
 async def delete_upload(upload_id: str, request: Request):
     """Drop a slot and its file before it expires (owner only in cloud mode)."""
     slot = pending_uploads.get(upload_id)
-    if not slot or (BILLING_ENABLED and slot.get("user_id") != await _owner_id(request)):
+    if not slot:
         raise HTTPException(status_code=404, detail="Unknown or expired upload_id")
     pending_uploads.pop(upload_id, None)
     try:
@@ -3368,7 +3160,6 @@ async def create_template_analysis_job(
     stage = "request_validation"
     try:
         _assert_data_storage_available()
-        _reference_templates_local_only()
         if not rights_confirmed:
             raise HTTPException(
                 status_code=400,
@@ -3481,7 +3272,6 @@ async def create_template_analysis_job(
 @app.get("/api/template-analysis/jobs")
 async def list_template_analysis_jobs():
     _assert_data_storage_available()
-    _reference_templates_local_only()
     diagnostic_id = uuid.uuid4().hex[:12]
     try:
         store = _template_analysis_store()
@@ -3502,7 +3292,6 @@ async def list_template_analysis_jobs():
 @app.get("/api/template-analysis/jobs/{job_id}")
 async def get_template_analysis_job(job_id: str):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     store = _template_analysis_store()
     try:
         job = await asyncio.to_thread(store.get, job_id)
@@ -3530,7 +3319,6 @@ async def update_template_analysis_review(
     update: TemplateAnalysisReviewRequest,
 ):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     from template_system.reviews import ReviewDecisionRequest, apply_review_decision
 
     store = _template_analysis_store()
@@ -3557,7 +3345,6 @@ class TemplateAnalysisLayoutRequest(BaseModel):
 @app.patch("/api/template-analysis/jobs/{job_id}/layout")
 async def choose_template_analysis_layout(job_id: str, request: TemplateAnalysisLayoutRequest):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     try:
         return {"review": _template_analysis_store().choose_composition(job_id, request.composition_id)}
     except (FileNotFoundError, KeyError):
@@ -3585,7 +3372,6 @@ class TemplateFontLabelRequest(BaseModel):
 @app.post('/api/template-analysis/font-label')
 async def resolve_template_font_label(request: TemplateFontLabelRequest):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     from template_system.adapters.google_fonts import resolve_model_label
     result = await asyncio.to_thread(resolve_model_label, request.label)
     if not result:
@@ -3596,7 +3382,6 @@ async def resolve_template_font_label(request: TemplateFontLabelRequest):
 @app.get('/api/template-analysis/font-model')
 async def template_font_model_status():
     _assert_data_storage_available()
-    _reference_templates_local_only()
     from template_system.font_classifier import model_status
     return await asyncio.to_thread(model_status, _font_classifier_dir())
 
@@ -3604,7 +3389,6 @@ async def template_font_model_status():
 @app.post('/api/template-analysis/font-model')
 async def install_template_font_model():
     _assert_data_storage_available()
-    _reference_templates_local_only()
     from template_system.font_classifier import install_model
     try:
         async with _FONT_MODEL_LOCK:
@@ -3617,7 +3401,6 @@ async def install_template_font_model():
 @app.post('/api/template-analysis/jobs/{job_id}/fonts/{region_id}')
 async def analyze_template_font(job_id: str, region_id: str):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     from template_system.font_classifier import find_fonts
     store = _template_analysis_store()
     try:
@@ -3640,7 +3423,6 @@ async def analyze_template_font(job_id: str, region_id: str):
 @app.patch("/api/template-analysis/jobs/{job_id}/catalog-layout")
 async def choose_template_catalog_layout(job_id: str, request: TemplateCatalogLayoutRequest):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     try:
         return {"review": _template_analysis_store().choose_catalog_layout(job_id, request.layout)}
     except FileNotFoundError:
@@ -3662,7 +3444,6 @@ class TemplateAnalysisDraftRequest(BaseModel):
 @app.post("/api/template-analysis/jobs/{job_id}/draft-template", status_code=201)
 async def save_template_analysis_draft(job_id: str, request: TemplateAnalysisDraftRequest):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     from template_system.reference_drafts import ReferenceDraftError, save_reviewed_reference_template
 
     analysis_store = _template_analysis_store()
@@ -3691,7 +3472,6 @@ async def save_template_analysis_draft(job_id: str, request: TemplateAnalysisDra
 @app.get("/api/template-library/templates")
 async def list_template_system_documents():
     _assert_data_storage_available()
-    _reference_templates_local_only()
     diagnostic_id = uuid.uuid4().hex[:12]
     try:
         storage = _template_system_storage()
@@ -3716,7 +3496,6 @@ async def list_template_system_documents():
 @app.delete("/api/template-library/templates/{template_id}")
 async def delete_template_system_document(template_id: str, revision: int = Query(ge=1)):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     from template_system.storage import (
         TemplateIntegrityError, TemplateNotFound, TemplateRevisionConflict,
     )
@@ -3745,7 +3524,6 @@ async def delete_template_system_document(template_id: str, revision: int = Quer
 @app.post("/api/template-analysis/jobs/{job_id}/retry-ai", status_code=202)
 async def retry_template_analysis_ai(job_id: str, request: Request):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     api_key = await resolve_gemini(request)
     if not api_key:
         raise HTTPException(status_code=400, detail="Save your Gemini API key in Settings before retrying.")
@@ -3766,7 +3544,6 @@ async def retry_template_analysis_ai(job_id: str, request: Request):
 @app.post("/api/template-analysis/jobs/{job_id}/cancel")
 async def cancel_template_analysis_job(job_id: str):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     store = _template_analysis_store()
     try:
         job = store.request_cancel(job_id)
@@ -3780,7 +3557,6 @@ async def cancel_template_analysis_job(job_id: str):
 @app.delete("/api/template-analysis/jobs/{job_id}")
 async def delete_template_analysis_job(job_id: str):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     active_task = _TEMPLATE_ANALYSIS_TASKS.get(job_id)
     if active_task is not None and not active_task.done():
         raise HTTPException(
@@ -3802,7 +3578,6 @@ async def delete_template_analysis_job(job_id: str):
 async def get_template_analysis_source(job_id: str):
     """Serve the original reference uploaded for this analysis job."""
     _assert_data_storage_available()
-    _reference_templates_local_only()
     store = _template_analysis_store()
     try:
         path = store.source_path(job_id)
@@ -3825,7 +3600,6 @@ async def get_template_analysis_source(job_id: str):
 @app.get("/api/template-analysis/jobs/{job_id}/evidence/{asset_id}")
 async def get_template_analysis_evidence(job_id: str, asset_id: str):
     _assert_data_storage_available()
-    _reference_templates_local_only()
     store = _template_analysis_store()
     try:
         path = store.evidence_path(job_id, asset_id)
@@ -3866,22 +3640,15 @@ def _reference_template_response(manifest: Dict[str, Any]) -> Dict[str, Any]:
     return item
 
 
-def _reference_templates_local_only():
-    if BILLING_ENABLED:
-        raise HTTPException(
-            status_code=501,
-            detail="Reference template storage needs account-scoped cloud storage before it can be enabled in managed mode.")
 
 
 @app.get("/api/reference-templates")
 async def list_reference_templates():
-    _reference_templates_local_only()
     return {"templates": [_reference_template_response(item) for item in reference_templates.list_all()]}
 
 
 @app.get("/api/reference-templates/{template_id}")
 async def get_reference_template(template_id: str):
-    _reference_templates_local_only()
     try:
         return _reference_template_response(reference_templates.get(template_id))
     except (ValueError, FileNotFoundError):
@@ -3895,7 +3662,6 @@ async def create_reference_template(
     category: Optional[str] = Form(None),
 ):
     """Store a reference once and extract the deterministic style blueprint."""
-    _reference_templates_local_only()
     original_name = os.path.basename(video.filename or "reference.mp4")
     suffix = os.path.splitext(original_name)[1].lower()
     if suffix not in reference_templates.VIDEO_SUFFIXES:
@@ -3931,7 +3697,6 @@ async def create_reference_template(
 @app.patch("/api/reference-templates/{template_id}")
 async def update_reference_template(template_id: str, update: ReferenceTemplateUpdate):
     """Save human-approved corrections without overwriting detected evidence."""
-    _reference_templates_local_only()
     try:
         manifest = reference_templates.get(template_id)
     except (ValueError, FileNotFoundError):
@@ -3971,7 +3736,7 @@ def _sweep_pending_uploads(now=None):
 def _take_pending_upload(upload_id, user_id):
     """The completed upload for this caller, or an HTTPException."""
     slot = pending_uploads.get(upload_id)
-    if not slot or (BILLING_ENABLED and slot.get("user_id") != user_id):
+    if not slot:
         raise HTTPException(status_code=404, detail="Unknown or expired upload_id")
     if not slot.get("complete") or not os.path.exists(slot["path"]):
         raise HTTPException(status_code=409, detail="Upload not received yet: PUT the video to upload_url first")
@@ -4073,7 +3838,6 @@ async def process_endpoint(
         template_revision = body.get("template_revision")
 
     if template_id is not None or template_revision is not None:
-        _reference_templates_local_only()
         if (not isinstance(template_id, str) or not isinstance(template_revision, (str, int))
                 or isinstance(template_revision, bool) or not str(template_revision).isdigit()
                 or int(template_revision) < 1):
@@ -4090,8 +3854,6 @@ async def process_endpoint(
     # Community Highlights is a local desktop-only source until its managed-cloud
     # credential and media ownership model is deliberately designed.
     if community_candidate_id:
-        if BILLING_ENABLED:
-            raise HTTPException(status_code=403, detail="Community Highlights generation is currently available only in the Clippy desktop app.")
         supplied_desktop_token = request.headers.get("X-Clippy-Token", "")
         if (
             not _DESKTOP_API_TOKEN
@@ -4117,7 +3879,7 @@ async def process_endpoint(
             return {"job_id": existing_job_id, "status": existing_candidate.get("generation_status"), "partial": None, "idempotent": True}
 
     api_key = await resolve_gemini(request)
-    if not api_key and not (llm_backend.active() and not BILLING_ENABLED):
+    if not api_key and (not llm_backend.active()):
         raise gemini_missing_error()
 
     # Normalize output format (auto = keep pipeline default).
@@ -4141,7 +3903,6 @@ async def process_endpoint(
         thumb_session = thumbnail_sessions.get(thumbnail_session_id)
         if not thumb_session:
             raise HTTPException(status_code=404, detail="Thumbnail session not found or expired")
-        await _assert_job_owner(request, thumb_session)
         src = thumb_session.get("video_path")
         if not src or not os.path.exists(src):
             raise HTTPException(status_code=404, detail="Source video for this session is no longer on disk")
@@ -4149,7 +3910,7 @@ async def process_endpoint(
     # Agent upload (POST /api/uploads + PUT): the file is already on disk.
     upload_slot = None
     if upload_id and not url and not file and not thumb_session:
-        upload_slot = _take_pending_upload(upload_id, await _owner_id(request))
+        upload_slot = _take_pending_upload(upload_id, None)
 
     if not url and not file and not thumb_session and not upload_slot and not community_candidate_id:
         raise HTTPException(status_code=400, detail="Must provide URL, File or upload_id")
@@ -4480,41 +4241,21 @@ async def process_endpoint(
 
     print(f"[attestation] job={job_id} ip={attestation['ip']} source={attestation['source']} ack=true")
 
-    # Meter + reserve minutes for managed users (no-op for BYOK / self-host).
-    try:
-        user_id, priority, reservation_id, user_plan, partial = await reserve_process_minutes(
-            request, url, input_path, job_id, max_minutes=max_minutes)
-    except Exception as error:
-        if community_candidate_claimed:
-            try:
-                capture_sessions.update_candidate_generation(community_candidate_id, job_id, status="failed", error="Clippy could not reserve the generation job. Retry this approved candidate.")
-            except Exception:
-                pass
-            if input_path:
-                try:
-                    os.remove(input_path)
-                except OSError:
-                    pass
-            shutil.rmtree(job_output_dir, ignore_errors=True)
-            community_log_event("generation.reservation.failed", level=logging.ERROR, candidate_id=community_candidate_id, job_id=job_id, error_type=type(error).__name__)
-        raise
+    user_id, priority, reservation_id, user_plan, partial = None, 2, None, None, None
 
     # Pre-flight quality gate: probe the offered resolution BEFORE starting, so
     # the user can abort (refresh cookies / update yt-dlp) instead of burning
     # 20 min on a 360p-only source. Fail-open: any probe error starts normally.
     # The probe also runs under force_low_quality so the short-source check
-    # can't be bypassed through the quality-gate confirm. It runs AFTER the
-    # metering step (entitlement, job limit, balance, the hourly probe cap), so
-    # an account with no minutes cannot use it as a free yt-dlp runner; a
-    # rejection hands the reservation back.
+    # can't be bypassed through the quality-gate confirmation.
     if url and (QUALITY_GATE_MIN_HEIGHT > 0 or MIN_SOURCE_SECONDS > 0):
         try:
             gate = await _quality_gate(url, force_low)
         except BaseException:
-            await _drop_unstarted_job(reservation_id, job_output_dir)
+            _drop_unstarted_job(job_output_dir)
             raise
         if gate is not None:
-            await _drop_unstarted_job(reservation_id, job_output_dir)
+            _drop_unstarted_job(job_output_dir)
             return gate
 
     # A metered URL job never processes more than it paid for: the duration
@@ -4548,12 +4289,11 @@ async def process_endpoint(
 
     # Reserve a local project only after source validation and upload staging
     # have succeeded. This makes queued/in-progress work visible in Library.
-    if not BILLING_ENABLED:
-        try:
-            fallback_title = Path(input_path).stem.removeprefix(f"{job_id}_") if input_path else "Processing YouTube video"
-            local_library.reserve_project(job_id, fallback_title, input_path, url)
-        except Exception as library_error:
-            print(f"⚠️ Could not reserve Library project for {job_id}: {library_error}")
+    try:
+        fallback_title = Path(input_path).stem.removeprefix(f"{job_id}_") if input_path else "Processing YouTube video"
+        local_library.reserve_project(job_id, fallback_title, input_path, url)
+    except Exception as library_error:
+        print(f"⚠️ Could not reserve Library project for {job_id}: {library_error}")
 
     # Enqueue Job
     jobs[job_id] = {
@@ -4683,7 +4423,7 @@ def _presented_status(job_id, job):
 
 def _can_retry_gemini(job):
     return bool(
-        _DESKTOP_MODE and not BILLING_ENABLED and not _draining
+        _DESKTOP_MODE and not _draining
         and job.get("status") == "failed" and job.get("gemini_retryable")
         and job.get("cmd") and job.get("output_dir")
         and not job.get("community_candidate_id")
@@ -4694,9 +4434,8 @@ def _can_retry_gemini(job):
 @app.post("/api/jobs/{job_id}/retry-gemini")
 async def retry_generation_gemini(job_id: str, request: Request):
     job = jobs.get(job_id)
-    if not _DESKTOP_MODE or BILLING_ENABLED or job is None:
+    if not _DESKTOP_MODE or job is None:
         raise HTTPException(404, "Job not found")
-    await _assert_job_owner(request, job)
     if jobs.get(job_id) is not job or job_id in _running_jobs or not _can_retry_gemini(job):
         raise HTTPException(409, "This job cannot retry Gemini right now.")
     # Use the same job, source, template snapshot, and in-memory credentials.
@@ -4719,7 +4458,6 @@ async def get_status(job_id: str, request: Request):
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    await _assert_job_owner(request, job)
     _logs_view = _visible_logs_timed(job['logs'])
     return {
         "status": _presented_status(job_id, job),
@@ -4767,87 +4505,20 @@ def _locate_source(job_id: str):
 # How long a signed source URL stays valid. Long enough to survive an editing
 # session and a page reload, short enough that a link leaked through a log, a
 # referer or a shared screenshot is dead by the time anyone tries it.
-SOURCE_URL_TTL_SECONDS = int(os.environ.get("SOURCE_URL_TTL_SECONDS", "21600"))
-
-
-def _source_signature(job_id: str, exp: int) -> str:
-    """HMAC tying a job id to an expiry, keyed on the app's JWT secret."""
-    secret = (_cloud_config.settings.jwt_secret if BILLING_ENABLED else "") or ""
-    msg = f"{job_id}:{exp}".encode()
-    return hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()[:32]
-
-
-def _job_record(job_id: str):
-    """The in-memory job record, or what the shared disk says about it."""
-    return jobs.get(job_id) or _job_view_from_disk(job_id)
-
-
 def _signed_source_url(job_id: str) -> str:
-    """The URL to hand a `<video>` tag for this job's source.
-
-    Every place that returns a source URL to the browser must go through here:
-    a caller that builds the bare path instead ships a player that cannot
-    authenticate, and the clip editor's source monitor 404s in cloud while
-    working perfectly in self-host and in every test.
-    """
-    if not BILLING_ENABLED:
-        return f"/api/source/{job_id}"
-    exp = int(time.time()) + SOURCE_URL_TTL_SECONDS
-    return f"/api/source/{job_id}?exp={exp}&sig={_source_signature(job_id, exp)}"
+    """Keep the local source route for existing preview clients."""
+    return f"/api/source/{job_id}"
 
 
 @app.get("/api/source-url/{job_id}")
-async def get_source_url(job_id: str, request: Request):
-    """Mint a short-lived signed URL for this job's source video.
-
-    A `<video src>` cannot carry an Authorization header, which is why
-    /api/source was left open in the first place. So the owner asks for a
-    capability URL here, with the bearer token, and hands the player that.
-    """
-    record = _job_record(job_id)
-    if record is None:
-        # No record means no owner to check, and minting anyway would hand out
-        # a working key to whoever asked: the one door in this design that
-        # gives a capability without asking who you are. A real job resolves
-        # here (metadata recovers it, an in-flight one has a manifest naming
-        # its owner), so the only callers this turns away are asking about a
-        # job that does not exist. Off billing there is nothing to protect and
-        # the self-host preview must keep working.
-        if BILLING_ENABLED:
-            raise HTTPException(status_code=404, detail="Source not found")
-    else:
-        await _assert_job_owner(request, record)
+async def get_source_url(job_id: str):
     return {"url": _signed_source_url(job_id)}
 
 
 @app.get("/api/source/{job_id}")
 async def get_source_video(job_id: str, request: Request,
                            exp: int = 0, sig: str = ""):
-    """Stream a job's original source video for the live-analysis preview and
-    the clip editor's source monitor.
-
-    Uploaded sources are blob URLs in the browser and don't survive a reload,
-    so the recovered session points the preview here instead.
-
-    This one endpoint serves the untouched original, which for a URL job is the
-    file we downloaded. Left open it is a public downloader wearing a UUID, so
-    a cloud job with an owner needs either a signed URL from /api/source-url or
-    a bearer token on the request. Self-host and ownerless BYOK jobs are
-    unchanged: there is no owner to check and no secret to sign with.
-    """
-    signed = (
-        BILLING_ENABLED and sig
-        and exp > time.time()
-        and hmac.compare_digest(sig, _source_signature(job_id, exp))
-    )
-    # Gated on BILLING_ENABLED, not just on `signed`: _job_record falls through
-    # to _job_view_from_disk, which rescans the whole output directory. Off
-    # billing there is no owner to find, so that scan would run on every single
-    # preview load and buy nothing.
-    if not signed and BILLING_ENABLED:
-        record = _job_record(job_id)
-        if record is not None:
-            await _assert_job_owner(request, record)
+    """Stream the retained original for the live-analysis and editor previews."""
     source_path = _locate_source(job_id)
     if not source_path:
         raise HTTPException(status_code=404, detail="Source not found")
@@ -4856,8 +4527,6 @@ async def get_source_video(job_id: str, request: Request,
 
 @app.get("/api/library/storage")
 async def get_local_library_storage():
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     return {
         "data_directory": str(Path(DATA_DIR).expanduser().resolve()),
         "output_directory": str(Path(OUTPUT_DIR).expanduser().resolve()),
@@ -4909,17 +4578,12 @@ async def _prepare_desktop_maintenance(operation: str):
             1 for slot in pending_uploads.values()
             if isinstance(slot, dict) and not slot.get("complete")
         )
-        active_publications = sum(
-            1 for publication in publish_jobs.values()
-            if isinstance(publication, dict) and publication.get("status") == "uploading"
-        )
-        if active_jobs or active_uploads or active_publications:
+        if active_jobs or active_uploads:
             raise HTTPException(
                 status_code=409,
                 detail=(
                     f"Finish or cancel active work before {operation} "
-                    f"({active_jobs} generation jobs, {active_uploads} incomplete uploads, "
-                    f"{active_publications} active publications)."
+                    f"({active_jobs} generation jobs, {active_uploads} incomplete uploads)."
                 ),
             )
 
@@ -4945,39 +4609,29 @@ def _cancel_desktop_maintenance():
 
 @app.post("/api/library/storage/prepare-move")
 async def prepare_local_library_storage_move():
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     return await _prepare_desktop_maintenance("moving the Clippy data directory")
 
 
 @app.post("/api/desktop/update/prepare")
 async def prepare_desktop_update():
     """Approve an update only after all backend-visible work has settled."""
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Desktop updates are unavailable in cloud mode.")
     return await _prepare_desktop_maintenance("installing a Clippy update")
 
 
 @app.post("/api/desktop/update/cancel")
 async def cancel_desktop_update():
     """Cancel a prepared update while the current backend is still running."""
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Desktop updates are unavailable in cloud mode.")
     _cancel_desktop_maintenance()
     return {"ready": True, "cancelled": True}
 
 
 @app.get("/api/library/settings")
 async def get_local_library_settings():
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     return local_library.get_settings()
 
 
 @app.put("/api/library/settings")
 async def update_local_library_settings(request: Request):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         payload = await request.json()
         if not isinstance(payload, dict):
@@ -4993,8 +4647,6 @@ def _with_archive_pending(project, project_id):
 
 @app.get("/api/library/projects")
 async def local_library_projects():
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     # One-time-friendly migration: completed jobs still inside the current
     # retention window are imported the first time the local Library is opened.
     for job_id, job in list(jobs.items()):
@@ -5024,8 +4676,6 @@ async def local_library_projects():
 
 @app.post("/api/library/projects/{project_id}/sync")
 async def sync_local_library_project(project_id: str):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     if local_library.is_deleted(project_id):
         return {"deleted": True, "project_id": project_id}
     job = jobs.get(project_id)
@@ -5052,8 +4702,6 @@ async def sync_local_library_project(project_id: str):
 
 @app.get("/api/library/projects/{project_id}")
 async def local_library_project(project_id: str):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         return _with_archive_pending(local_library.get_project(project_id), project_id)
     except (ValueError, FileNotFoundError):
@@ -5062,8 +4710,6 @@ async def local_library_project(project_id: str):
 
 @app.get("/api/library/projects/{project_id}/thumbnail")
 async def local_library_project_thumbnail(project_id: str):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         return FileResponse(local_library.project_thumbnail_path(project_id), media_type="image/jpeg")
     except (ValueError, FileNotFoundError):
@@ -5072,8 +4718,6 @@ async def local_library_project_thumbnail(project_id: str):
 
 @app.get("/api/library/projects/{project_id}/clips/{clip_id}/thumbnail")
 async def local_library_clip_thumbnail(project_id: str, clip_id: str):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         return FileResponse(local_library.clip_thumbnail_path(project_id, clip_id), media_type="image/jpeg")
     except (ValueError, FileNotFoundError):
@@ -5082,8 +4726,6 @@ async def local_library_clip_thumbnail(project_id: str, clip_id: str):
 
 @app.put("/api/library/projects/{project_id}")
 async def rename_local_library_project(project_id: str, request: Request):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         payload = await request.json()
         if not isinstance(payload, dict):
@@ -5102,8 +4744,6 @@ async def rename_local_library_project(project_id: str, request: Request):
 
 @app.get("/api/library/projects/{project_id}/clips/{clip_id}/captions")
 async def get_local_library_captions(project_id: str, clip_id: str):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         project = local_library.get_project(project_id)
         clip = next((item for item in project.get("clips", []) if item.get("clip_id") == clip_id), None)
@@ -5119,8 +4759,6 @@ async def get_local_library_captions(project_id: str, clip_id: str):
 
 @app.put("/api/library/projects/{project_id}/clips/{clip_id}/captions")
 async def update_local_library_captions(project_id: str, clip_id: str, request: Request):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         payload = await request.json()
         if not isinstance(payload, dict):
@@ -5134,8 +4772,6 @@ async def update_local_library_captions(project_id: str, clip_id: str, request: 
 
 @app.get("/api/library/projects/{project_id}/clips/{clip_id}/video")
 async def local_library_clip_video(project_id: str, clip_id: str):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         path = local_library.clip_path(project_id, clip_id)
         return FileResponse(path, media_type="video/mp4", headers={"Content-Disposition": "inline"})
@@ -5145,8 +4781,6 @@ async def local_library_clip_video(project_id: str, clip_id: str):
 
 @app.get("/api/library/projects/{project_id}/download-all")
 async def download_local_library_project(project_id: str):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         project = local_library.get_project(project_id)
         export_dir = local_library.root / "exports"
@@ -5169,8 +4803,6 @@ async def download_local_library_project(project_id: str):
 
 @app.delete("/api/library/projects/{project_id}/clips/{clip_id}")
 async def delete_local_library_clip(project_id: str, clip_id: str):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         project = local_library.delete_clip(project_id, clip_id)
         return {"deleted": True, "project": project}
@@ -5182,8 +4814,6 @@ async def delete_local_library_clip(project_id: str, clip_id: str):
 
 @app.delete("/api/library/projects/{project_id}")
 async def delete_local_library_project(project_id: str):
-    if BILLING_ENABLED:
-        raise HTTPException(status_code=404, detail="Local Library is unavailable in cloud mode.")
     try:
         local_library._project_dir(project_id)
         if _job_has_unarchived_output(project_id):
@@ -5198,7 +4828,7 @@ async def delete_local_library_project(project_id: str):
 async def download_all_clips(job_id: str, request: Request):
     """Bundle every expected current clip into a uniquely staged ZIP."""
     if job_id in jobs:
-        await _assert_job_owner(request, jobs[job_id])
+        pass
 
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
@@ -5273,7 +4903,7 @@ async def edit_clip(
     # Cloud (paid) mode disables BYOK: ignore any body api_key so it can't skip
     # the entitlement gate or metering (mirrors resolve_gemini ignoring the
     # header). Self-host keeps BYOK — the body key wins there.
-    body_key = None if BILLING_ENABLED else req.api_key
+    body_key = (req.api_key)
     final_api_key = body_key or await resolve_gemini(request)
 
     if not final_api_key:
@@ -5283,15 +4913,11 @@ async def edit_clip(
         raise HTTPException(status_code=404, detail="Job not found")
 
     job = jobs[req.job_id]
-    await _assert_job_owner(request, job)
     if 'result' not in job or 'clips' not in job['result']:
         raise HTTPException(status_code=400, detail="Job result not available")
 
     # Meter the managed Gemini call so it can't be looped for free. Skip only for
     # genuine BYOK (self-host body key) — in cloud, body_key is always None.
-    edit_minutes = _cloud_config.MANAGED_ANALYSIS_MINUTES if BILLING_ENABLED else 0
-    reservation_id = None if body_key else await reserve_managed_action(
-        request, edit_minutes, req.job_id, "edit")
 
     try:
         # Resolve Input Path: Prefer explict input_filename from frontend (chaining edits)
@@ -5421,8 +5047,6 @@ async def edit_clip(
             print(f"⚠️ Failed to update metadata.json: {e}")
 
 
-        if reservation_id:
-            await _metering.commit_reservation(reservation_id)
         return {
             "success": True,
             "new_video_url": new_video_url,
@@ -5430,8 +5054,6 @@ async def edit_clip(
         }
 
     except Exception as e:
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
         print(f"❌ Edit Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -5481,7 +5103,6 @@ async def get_clip_template_font(job_id: str, clip_index: int, request: Request)
     """Serve only the verified caption font attached to this job's template."""
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
-    await _assert_job_owner(request, jobs[job_id])
     output_dir = Path(OUTPUT_DIR) / job_id
     metadata_files = sorted(output_dir.glob('*_metadata.json'))
     if not metadata_files:
@@ -5512,7 +5133,6 @@ async def get_clip_transcript(job_id: str, clip_index: int, request: Request):
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
-    await _assert_job_owner(request, jobs[job_id])
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
 
@@ -5606,7 +5226,6 @@ async def get_clip_edl(job_id: str, clip_index: int, request: Request):
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[job_id]
-    await _assert_job_owner(request, job)
 
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
@@ -5669,8 +5288,7 @@ async def get_clip_edl(job_id: str, clip_index: int, request: Request):
             "min_segment_seconds": recut.MIN_SEGMENT_SECONDS,
             "max_total_seconds": recut.MAX_TOTAL_SECONDS,
         },
-        "rerender_minutes": (max(1, math.ceil(total / 60.0))
-                             if BILLING_ENABLED else 0),
+        "rerender_minutes": ((0)),
     }
 
 
@@ -5725,11 +5343,9 @@ async def rerender_clip(req: RerenderRequest, request: Request):
       re-reframe with the same engine the pipeline used. 409 when the source
       already aged out.
     """
-    await require_managed_entitlement(request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
-    await _assert_job_owner(request, job)
 
     # Serialize rerenders per job: concurrent saves (easy for an MCP agent to
     # produce) would otherwise race on the shared metadata.json
@@ -5806,10 +5422,7 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                     "must stay within the original clip range."))
 
     total = recut.total_duration(segments)
-    rerender_minutes = (max(1, math.ceil(total / 60.0))
-                        if BILLING_ENABLED else 0)
-    reservation_id = await reserve_managed_action(
-        request, rerender_minutes, req.job_id, "rerender")
+    rerender_minutes = ((0))
 
     v_transcript = (recut.virtual_transcript(transcript, segments)
                     if req.reapply_captions else None)
@@ -5879,8 +5492,6 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
         if req.clip_index < len(mem_clips):
             mem_clips[req.clip_index].update(updates)
 
-        if reservation_id:
-            await _metering.commit_reservation(reservation_id)
         return {
             "success": True,
             "new_video_url": new_video_url,
@@ -5892,8 +5503,6 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
             "render_path": "fast" if fast else "source",
         }
     except Exception as e:
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
         print(f"❌ Rerender Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -5945,11 +5554,9 @@ async def get_clip_scenes(job_id: str, clip_index: int, request: Request):
     """
     # Entitlement too, not just ownership: listing scenes cuts the clip from
     # source, runs scene detection and encodes a preview — real compute.
-    await require_managed_entitlement(request)
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[job_id]
-    await _assert_job_owner(request, job)
 
     output_dir = os.path.join(OUTPUT_DIR, job_id)
     json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
@@ -6101,11 +5708,9 @@ async def set_clip_background(req: ClipBackgroundRequest, request: Request):
     enlarged duplicate behind it; solid mode uses the selected solid color.
     This is a delivery edit and does not alter the clean canonical source.
     """
-    await require_managed_entitlement(request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
-    await _assert_job_owner(request, job)
     if req.mode not in ("blur", "solid"):
         raise HTTPException(status_code=400, detail="mode must be blur or solid")
     color = (req.color or "#111111").strip()
@@ -6229,11 +5834,9 @@ async def edit_clip_watermark(
     width_fraction: float = Form(0.18),
 ):
     """Burn an uploaded PNG/WebP logo into the current delivered clip."""
-    await require_managed_entitlement(request)
     if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[job_id]
-    await _assert_job_owner(request, job)
     if not (0 <= x <= 1 and 0 <= y <= 1 and 0.03 <= width_fraction <= 0.8):
         raise HTTPException(status_code=400, detail="Invalid watermark position or size")
     suffix = os.path.splitext(logo.filename or "")[1].lower()
@@ -6333,11 +5936,9 @@ async def reframe_clip(req: ReframeRequest, request: Request):
     framing rode along with a trim save, changing the trim would silently move
     every override onto the wrong shot.
     """
-    await require_managed_entitlement(request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
-    await _assert_job_owner(request, job)
 
     def _fraction(v):
         return min(1.0, max(0.0, float(v)))
@@ -6404,10 +6005,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
     # A reframe re-renders the full cut from source — same work as a source-path
     # rerender, so it meters the same.
     total = recut.total_duration(segments)
-    rerender_minutes = (max(1, math.ceil(total / 60.0))
-                        if BILLING_ENABLED else 0)
-    reservation_id = await reserve_managed_action(
-        request, rerender_minutes, req.job_id, "reframe")
+    rerender_minutes = ((0))
 
     # Every default clip ships with burned captions; re-rendering without them
     # would silently hand back a caption-less file.
@@ -6465,8 +6063,6 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
         if req.clip_index < len(mem_clips):
             mem_clips[req.clip_index].update(updates)
 
-        if reservation_id:
-            await _metering.commit_reservation(reservation_id)
         # The cut is untouched, but the response mirrors /rerender's shape
         # so the dashboard can reuse one handler without clearing the
         # clip's timing fields.
@@ -6479,8 +6075,6 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
             "framed_scenes": sorted(overrides),
         }
     except Exception as e:
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
         print(f"Reframe Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -6488,31 +6082,20 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
 # --- Remotion Render Proxy ---
 RENDER_SERVICE_URL = os.getenv("RENDER_SERVICE_URL", "http://127.0.0.1:13100")
 # render id -> owner user id (None for self-host / BYOK), for the status poll.
-_render_owners: Dict[str, Optional[str]] = {}
 
 @app.post("/api/render")
 async def proxy_render(request: Request):
     """Proxy render requests to the Node.js Remotion render service."""
-    await require_managed_entitlement(request)
     import httpx
     body = await request.json()
-    render_minutes = _cloud_config.RENDER_MINUTES if BILLING_ENABLED else 0
-    reservation_id = await reserve_managed_action(
-        request, render_minutes, str(uuid.uuid4()), "render")
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             renderer_headers = {"X-Clippy-Token": _DESKTOP_API_TOKEN} if _DESKTOP_API_TOKEN else {}
             resp = await client.post(f"{RENDER_SERVICE_URL}/render", json=body, headers=renderer_headers)
             resp.raise_for_status()
         result = resp.json()
-        if isinstance(result, dict) and result.get("renderId"):
-            _render_owners[str(result["renderId"])] = await _owner_id(request)
-        if reservation_id:
-            await _metering.commit_reservation(reservation_id)
         return result
     except Exception as e:
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
         raise HTTPException(status_code=502, detail=f"Render service unavailable: {e}")
 
 @app.get("/api/render/{render_id}")
@@ -6522,13 +6105,6 @@ async def proxy_render_status(render_id: str, request: Request):
     # The id goes into the upstream path: ids are uuids, nothing else passes.
     if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", render_id or ""):
         raise HTTPException(status_code=404, detail="Not found")
-    if BILLING_ENABLED:
-        # Only the account that started the render may poll it (and read its
-        # output URL). An id this instance never issued is refused rather than
-        # passed through.
-        if render_id not in _render_owners:
-            raise HTTPException(status_code=404, detail="Not found")
-        await _assert_job_owner(request, {"user_id": _render_owners[render_id]})
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             renderer_headers = {"X-Clippy-Token": _DESKTOP_API_TOKEN} if _DESKTOP_API_TOKEN else {}
@@ -6559,13 +6135,10 @@ async def generate_effects_config(
         raise HTTPException(status_code=404, detail="Job not found")
 
     job = jobs[req.job_id]
-    await _assert_job_owner(request, job)
     if 'result' not in job or 'clips' not in job['result']:
         raise HTTPException(status_code=400, detail="Job result not available")
 
     # Meter the managed Gemini call (no-op for self-host).
-    fx_minutes = _cloud_config.MANAGED_ANALYSIS_MINUTES if BILLING_ENABLED else 0
-    reservation_id = await reserve_managed_action(request, fx_minutes, req.job_id, "effects")
 
     try:
         # Resolve input path
@@ -6645,17 +6218,11 @@ async def generate_effects_config(
         if effects_config is None:
             raise HTTPException(status_code=500, detail="Failed to generate effects config from Gemini")
 
-        if reservation_id:
-            await _metering.commit_reservation(reservation_id)
         return {"effects": effects_config}
 
     except HTTPException:
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
         raise
     except Exception as e:
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
         print(f"❌ Effects Generation Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -6670,13 +6237,11 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
                 detail=f"Unknown preset. Use one of: {', '.join(CAPTION_PRESETS)}.")
         req = req.model_copy(update={k: v for k, v in preset.items()
                                      if k not in req.model_fields_set})
-    await require_managed_entitlement(request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     
     # Reload job data from disk just in case metadata was updated
     job = jobs[req.job_id]
-    await _assert_job_owner(request, job)
 
     # We need to access metadata.json to get the transcript
     output_dir = os.path.join(OUTPUT_DIR, req.job_id)
@@ -6796,10 +6361,7 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     # The dubbed path is the exception and keeps the charge: it runs a fresh
     # Whisper transcription over the translated audio, which is real work.
     is_dubbed = filename.startswith("translated_")
-    subtitle_minutes = (_cloud_config.subtitle_minutes_for(filename)
-                        if BILLING_ENABLED else 0)
-    reservation_id = await reserve_managed_action(
-        request, subtitle_minutes, req.job_id, "subtitle")
+    subtitle_minutes = ((0))
 
     try:
         # 1. Generate SRT — from the existing transcript, or a fresh
@@ -6842,12 +6404,8 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
         
     except Exception as e:
         print(f"❌ Subtitle Error: {e}")
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
         raise HTTPException(status_code=500, detail=str(e))
 
-    if reservation_id:
-        await _metering.commit_reservation(reservation_id)
 
     output_filename = await _deliver(request, req.job_id, output_filename)
 
@@ -6905,11 +6463,9 @@ async def remove_subtitles(req: RemoveSubtitlesRequest, request: Request):
     no quota: the pipeline always keeps the clean file next to the derived
     ``subtitled_<ts>_`` one, so removing is just choosing the other file.
     """
-    await require_managed_entitlement(request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     job = jobs[req.job_id]
-    await _assert_job_owner(request, job)
 
     output_dir = os.path.join(OUTPUT_DIR, req.job_id)
     json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
@@ -6967,12 +6523,10 @@ class HookRequest(BaseModel):
 
 @app.post("/api/hook")
 async def add_hook(req: HookRequest, request: Request):
-    await require_managed_entitlement(request)
     if req.job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
 
     job = jobs[req.job_id]
-    await _assert_job_owner(request, job)
     output_dir = os.path.join(OUTPUT_DIR, req.job_id)
     json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
     
@@ -7030,9 +6584,6 @@ async def add_hook(req: HookRequest, request: Request):
         font_scale = size_map.get(req.size, 1.0)
 
         # Meter the FFmpeg overlay re-encode (no-op for BYOK / self-host).
-        hook_minutes = _cloud_config.HOOK_MINUTES if BILLING_ENABLED else 0
-        reservation_id = await reserve_managed_action(
-            request, hook_minutes, req.job_id, "hook")
 
         try:
             # Run in thread pool
@@ -7048,12 +6599,8 @@ async def add_hook(req: HookRequest, request: Request):
 
         except Exception as e:
             print(f"❌ Hook Error: {e}")
-            if reservation_id:
-                await _metering.release_reservation(reservation_id)
             raise HTTPException(status_code=500, detail=str(e))
 
-        if reservation_id:
-            await _metering.commit_reservation(reservation_id)
 
     # Captions back on top (see /api/edit for the same invariant).
     if had_captions:
@@ -7128,7 +6675,6 @@ async def translate_clip(
         raise HTTPException(status_code=404, detail="Job not found")
 
     job = jobs[req.job_id]
-    await _assert_job_owner(request, job)
     output_dir = os.path.join(OUTPUT_DIR, req.job_id)
     json_files = glob.glob(os.path.join(output_dir, "*_metadata.json"))
 
@@ -7223,7 +6769,6 @@ async def thumbnail_upload(
     url: Optional[str] = Form(None),
 ):
     """Upload video and start background Whisper transcription immediately."""
-    await require_managed_entitlement(request)
     if not url and not file:
         raise HTTPException(status_code=400, detail="Must provide URL or File")
 
@@ -7248,13 +6793,10 @@ async def thumbnail_upload(
 
     # Meter a fixed guard cost for the background download + Whisper transcription
     # so an entitled user can't loop it for free. Settled when the job finishes.
-    transcribe_minutes = _cloud_config.TRANSCRIBE_MINUTES if BILLING_ENABLED else 0
-    reservation_id = await reserve_managed_action(
-        request, transcribe_minutes, session_id, "thumbnail_transcribe")
 
     # Initialize session
     thumbnail_sessions[session_id] = {
-        "user_id": await _owner_id(request),
+        "user_id": None,
         "video_path": video_path,
         "transcript_event": transcript_event,
         "transcript_ready": False,
@@ -7298,13 +6840,9 @@ async def thumbnail_upload(
                 "language": transcript.get("language", "en"),
             })
             print(f"✅ [Thumbnail] Background Whisper complete for session {session_id}")
-            if reservation_id:
-                await _metering.commit_reservation(reservation_id)
         except Exception as e:
             print(f"❌ [Thumbnail] Background Whisper failed: {e}")
             thumbnail_sessions[session_id]["transcript_error"] = str(e)
-            if reservation_id:
-                await _metering.release_reservation(reservation_id)
         finally:
             transcript_event.set()
 
@@ -7331,7 +6869,6 @@ async def thumbnail_analyze(
     # Check for pre-existing session with background Whisper
     if session_id and session_id in thumbnail_sessions:
         session = thumbnail_sessions[session_id]
-        await _assert_job_owner(request, session)
 
         # Wait for background Whisper to complete
         transcript_event = session.get("transcript_event")
@@ -7372,8 +6909,6 @@ async def thumbnail_analyze(
                     buffer.write(chunk)
 
     # Meter the managed Gemini analysis (no-op for self-host).
-    analyze_minutes = _cloud_config.MANAGED_ANALYSIS_MINUTES if BILLING_ENABLED else 0
-    reservation_id = await reserve_managed_action(request, analyze_minutes, session_id, "thumbnail_analyze")
 
     try:
         # Run analysis in thread pool (skips Whisper if pre_transcript is available)
@@ -7382,7 +6917,7 @@ async def thumbnail_analyze(
 
         # Store/update session context
         if session_id not in thumbnail_sessions:
-            thumbnail_sessions[session_id] = {"user_id": await _owner_id(request)}
+            thumbnail_sessions[session_id] = {"user_id": None}
 
         thumbnail_sessions[session_id].update({
             "context": result.get("transcript_summary", ""),
@@ -7395,8 +6930,6 @@ async def thumbnail_analyze(
             "video_duration": result.get("video_duration", 0)
         })
 
-        if reservation_id:
-            await _metering.commit_reservation(reservation_id)
         return {
             "session_id": session_id,
             "titles": result.get("titles", []),
@@ -7407,8 +6940,6 @@ async def thumbnail_analyze(
         }
 
     except Exception as e:
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
         print(f"❌ Thumbnail Analyze Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -7433,14 +6964,14 @@ async def thumbnail_titles(
         session_id = req.session_id or str(uuid.uuid4())
         if session_id not in thumbnail_sessions:
             thumbnail_sessions[session_id] = {
-                "user_id": await _owner_id(request),
+                "user_id": None,
                 "context": "",
                 "titles": [req.title],
                 "language": "en",
                 "conversation": []
             }
         else:
-            await _assert_job_owner(request, thumbnail_sessions[session_id])
+            pass
         return {"session_id": session_id, "titles": [req.title]}
 
     # Refinement mode
@@ -7451,7 +6982,6 @@ async def thumbnail_titles(
         raise HTTPException(status_code=400, detail="Must provide message or title")
 
     session = thumbnail_sessions[req.session_id]
-    await _assert_job_owner(request, session)
 
     # Add user message to conversation history
     session["conversation"].append({"role": "user", "content": req.message})
@@ -7508,26 +7038,17 @@ async def thumbnail_generate(
         raise gemini_missing_error()
 
     # Image generation is the one expensive managed Gemini call — paid plans only.
-    if BILLING_ENABLED:
-        user = await _user_from_request(request)
-        if user is not None and user.plan == "free":
-            raise HTTPException(status_code=403, detail={
-                "error": "plan_required",
-                "message": "AI thumbnail generation is available on paid plans.",
-            })
     # The session carries someone's transcript, titles and frames: only its
     # owner may generate from it (and be billed for it).
     _sess = thumbnail_sessions.get(session_id)
     if _sess is not None:
-        await _assert_job_owner(request, _sess)
+        pass
 
     # Clamp count
     count = min(max(1, count), 6)
 
     # Gemini image generation is the expensive managed call — meter it against the
     # plan quota (a batch ≈ THUMBNAIL_MINUTES). No-op for BYOK / self-host.
-    thumb_minutes = _cloud_config.THUMBNAIL_MINUTES if BILLING_ENABLED else 0
-    reservation_id = await reserve_managed_action(request, thumb_minutes, session_id, "thumbnail")
 
     # Save optional uploaded images. basename() on the session id and filenames
     # keeps everything inside UPLOAD_DIR (no "../" escape from client input).
@@ -7578,17 +7099,11 @@ async def thumbnail_generate(
             raise HTTPException(status_code=500, detail="Thumbnail generation failed. Please check your Gemini API key has access to image generation (gemini-3.1-flash-image-preview model).")
 
         # Success — charge the reserved minutes.
-        if reservation_id:
-            await _metering.commit_reservation(reservation_id)
         return {"thumbnails": thumbnails}
 
     except HTTPException:
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
         raise
     except Exception as e:
-        if reservation_id:
-            await _metering.release_reservation(reservation_id)
         print(f"❌ Thumbnail Generate Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -7600,7 +7115,6 @@ async def thumbnail_frames(session_id: str, request: Request):
     session = thumbnail_sessions.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
-    await _assert_job_owner(request, session)
     if "frames" in session:
         return {"frames": session["frames"]}
 
@@ -7644,7 +7158,6 @@ async def thumbnail_describe(
         raise HTTPException(status_code=404, detail="Session not found")
 
     session = thumbnail_sessions[req.session_id]
-    await _assert_job_owner(request, session)
     segments = session.get("transcript_segments", [])
     if not segments:
         raise HTTPException(status_code=400, detail="No transcript segments available. Please analyze a video first.")
@@ -7665,112 +7178,6 @@ async def thumbnail_describe(
     except Exception as e:
         print(f"❌ Thumbnail Describe Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
-
-@thumbnail_router.post("/api/thumbnail/publish")
-async def thumbnail_publish(
-    request: Request,
-    background_tasks: BackgroundTasks,
-    session_id: str = Form(...),
-    title: str = Form(...),
-    description: str = Form(...),
-    thumbnail_url: str = Form(...),
-    api_key: Optional[str] = Form(None),   # BYOK; ignored for managed users
-    user_id: Optional[str] = Form(None),   # BYOK profile; ignored for managed users
-):
-    """Kick off a background upload to YouTube via Upload-Post and return immediately."""
-    if session_id not in thumbnail_sessions:
-        raise HTTPException(status_code=404, detail="Session not found")
-
-    # Managed users: server key + forced own profile; body fields ignored.
-    upload_key, forced_profile = await resolve_upload_post(request, api_key)
-    if not upload_key:
-        raise HTTPException(status_code=400, detail="Missing Upload-Post API key")
-    post_user = forced_profile or user_id
-    if not post_user:
-        raise HTTPException(status_code=400, detail="Missing Upload-Post user profile")
-
-    session = thumbnail_sessions[session_id]
-    await _assert_job_owner(request, session)
-    video_path = session.get("video_path")
-    if not video_path or not os.path.exists(video_path):
-        raise HTTPException(status_code=404, detail="Original video file not found")
-
-    # Resolve thumbnail path from URL — sanitize against path traversal so a
-    # crafted thumbnail_url (e.g. "thumbnails/../../.env") can't read server
-    # files and exfiltrate them via the Upload-Post multipart body.
-    thumb_relative = thumbnail_url.lstrip("/")
-    if thumb_relative.startswith("thumbnails/"):
-        thumb_path = _safe_under(OUTPUT_DIR, thumb_relative)
-    else:
-        thumb_path = _safe_under(THUMBNAILS_DIR, thumb_relative)
-
-    if not thumb_path:
-        raise HTTPException(status_code=400, detail="Invalid thumbnail path")
-    if not os.path.exists(thumb_path):
-        raise HTTPException(status_code=404, detail="Thumbnail file not found")
-
-    # Generate a unique ID for this publish job so the frontend can poll
-    publish_id = str(uuid.uuid4())
-    publish_jobs[publish_id] = {"status": "uploading", "result": None, "error": None,
-                                "user_id": session.get("user_id")}
-
-    def do_upload():
-        """Runs in a thread via BackgroundTasks — does the actual multipart upload."""
-        try:
-            upload_url = "https://api.upload-post.com/api/upload"
-            headers = {"Authorization": f"Apikey {upload_key}"}
-            data_payload = {
-                "user": post_user,
-                "platform[]": ["youtube"],
-                "title": title,          # required base field (fallback)
-                "async_upload": "true",
-                "youtube_title": title,
-                "youtube_description": description,
-                "privacyStatus": "public",
-            }
-            video_filename = os.path.basename(video_path)
-            thumb_filename = os.path.basename(thumb_path)
-
-            print(f"📡 [Thumbnail] Publishing to YouTube via Upload-Post... (publish_id={publish_id})")
-            with open(video_path, "rb") as vf, open(thumb_path, "rb") as tf:
-                files = {
-                    "video": (video_filename, vf.read(), "video/mp4"),
-                    "thumbnail": (thumb_filename, tf.read(), "image/jpeg"),
-                }
-
-            # Use a long timeout — video uploads can take several minutes
-            with httpx.Client(timeout=600.0) as client:
-                response = client.post(upload_url, headers=headers, data=data_payload, files=files)
-
-            if response.status_code not in [200, 201, 202]:
-                err = f"Upload-Post API Error ({response.status_code}): {response.text}"
-                print(f"❌ {err}")
-                publish_jobs[publish_id]["status"] = "failed"
-                publish_jobs[publish_id]["error"] = err
-            else:
-                print(f"✅ [Thumbnail] Published successfully (publish_id={publish_id})")
-                publish_jobs[publish_id]["status"] = "done"
-                publish_jobs[publish_id]["result"] = response.json()
-
-        except Exception as e:
-            err = str(e)
-            print(f"❌ Thumbnail Publish Background Error: {err}")
-            publish_jobs[publish_id]["status"] = "failed"
-            publish_jobs[publish_id]["error"] = err
-
-    background_tasks.add_task(do_upload)
-    return {"publish_id": publish_id, "status": "uploading"}
-
-
-@thumbnail_router.get("/api/thumbnail/publish/status/{publish_id}")
-async def thumbnail_publish_status(publish_id: str, request: Request):
-    """Poll the status of a background publish job (owner only in cloud mode)."""
-    if publish_id not in publish_jobs:
-        raise HTTPException(status_code=404, detail="Publish job not found")
-    record = publish_jobs[publish_id]
-    await _assert_job_owner(request, record)
-    return {k: v for k, v in record.items() if k != "user_id"}
 
 
 if not _DESKTOP_MODE:

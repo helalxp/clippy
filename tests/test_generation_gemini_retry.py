@@ -44,7 +44,6 @@ def failed_job(tmp_path, monkeypatch):
                logs=[], env={"GEMINI_API_KEY": "fake"}, result=None)
     queued = []
     monkeypatch.setattr(backend, "_DESKTOP_MODE", True)
-    monkeypatch.setattr(backend, "BILLING_ENABLED", False)
     monkeypatch.setattr(backend, "_draining", False)
     monkeypatch.setattr(backend, "_running_jobs", set())
     monkeypatch.setattr(backend, "jobs", {"job": job})
@@ -91,4 +90,15 @@ def test_source_identity_is_checked_for_imports_and_downloads(tmp_path):
 def test_invalid_checkpoint_does_not_break_job_status(failed_job):
     backend, job, _, video = failed_job
     (video.parent / ".gemini-clip-retry.json").write_text("[]", encoding="utf-8")
+    assert not backend._can_retry_gemini(job)
+
+
+@pytest.mark.parametrize("changed", ["replace", "missing"])
+def test_retry_rejects_changed_transcript(failed_job, changed):
+    backend, job, _, video = failed_job
+    checkpoint = video.parent / ".transcript_checkpoint.json"
+    if changed == "missing":
+        checkpoint.unlink()
+    else:
+        checkpoint.write_text("{ truncated", encoding="utf-8")
     assert not backend._can_retry_gemini(job)
