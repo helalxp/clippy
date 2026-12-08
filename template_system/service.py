@@ -85,6 +85,11 @@ class TemplateApplicationService:
             font_asset, font_path = self.storage.get_asset(template_id, font_asset_id)
             if not font_asset.media_type.startswith("font/"):
                 raise ValueError("caption font_asset_id must reference a stored font asset")
+        elif resolved.recipe.captions.enabled:
+            from .adapters.font_lookup import windows_font
+            installed_font, fallback = windows_font(resolved.recipe.captions.font_family)
+            if installed_font and not fallback:
+                font_path = installed_font
 
         overlay_asset_paths: dict[str, Path] = {}
         overlay_font_paths: dict[str, Path] = {}

@@ -1,23 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle, CheckCircle2, Clock3, FileVideo, Loader2, RefreshCw,
   Sparkles, Trash2, Upload, XCircle,
 } from 'lucide-react';
 import { apiFetch, apiJson } from '../lib/api';
 import { getApiUrl } from '../config';
-import TemplateFindingCorrectionEditor from './TemplateFindingCorrectionEditor';
 import TemplateStyleCard from './TemplateStyleCard';
-import { applyLocalBoundary } from '../lib/templateStyleSummary';
+import { applyLocalBoundary, buildSavedTemplateSummary } from '../lib/templateStyleSummary';
 import { findingsToAccept } from '../lib/templateReview';
 
 const VIDEO_ACCEPT = 'video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo,.mp4,.mov,.mkv,.webm,.m4v,.avi';
-
-const formatSeconds = (value) => {
-  const seconds = Number(value);
-  if (!Number.isFinite(seconds) || seconds < 0) return 'Unknown';
-  const minutes = Math.floor(seconds / 60);
-  return (minutes ? minutes + 'm ' : '') + Math.round(seconds % 60) + 's';
-};
 
 const formatBytes = (value) => {
   const bytes = Number(value);
@@ -55,20 +47,6 @@ const STATUS = {
   failed: { label: 'Analysis failed', icon: XCircle, tone: 'text-danger' },
   cancelled: { label: 'Cancelled', icon: XCircle, tone: 'text-muted' },
 };
-
-function Confidence({ value }) {
-  const tone = value === 'high' ? 'text-emerald-700 bg-emerald-500/10' :
-    value === 'medium' ? 'text-brass bg-brass/10' : 'text-muted bg-paper2';
-  return <span className={'inline-flex rounded-full px-2 py-0.5 text-[10px] uppercase tracking-wide ' + tone}>{value || 'unknown'} confidence</span>;
-}
-
-function BoxSummary({ box }) {
-  if (!box) return <span className="readout">Position unavailable</span>;
-  const pct = (value) => Math.round(Number(value || 0) * 100) + '%';
-  return <span className="readout">X {pct(box.x)} · Y {pct(box.y)} · W {pct(box.width)} · H {pct(box.height)}</span>;
-}
-
-
 
 function mergeObject(target, patch) {
   Object.entries(patch || {}).forEach(([key, value]) => {
@@ -113,100 +91,6 @@ function applyReviewCorrections(report, reviewByKey) {
   return result;
 }
 
-function EvidenceFrame({ jobId, sample, box = null, boxes = null, onSelect = null }) {
-  const url = getApiUrl('/api/template-analysis/jobs/' + jobId + '/evidence/' + sample.asset_id);
-  const highlights = boxes?.length ? boxes : (box ? [box] : []);
-  const image = (
-    <span
-      className="relative block w-full overflow-hidden rounded-input border border-rule bg-paper2"
-      style={{ aspectRatio: String(sample.width || 16) + ' / ' + String(sample.height || 9) }}
-    >
-      <img src={url} alt={'Reference frame at ' + formatSeconds(sample.timestamp_ms / 1000)} className="absolute inset-0 w-full h-full object-contain" loading="lazy" />
-      {highlights.map((rect, index) => (
-        <span
-          key={index}
-          aria-hidden="true"
-          className="absolute border-2 border-amber-400 bg-amber-300/10 pointer-events-none"
-          style={{
-            left: (rect.x * 100) + '%',
-            top: (rect.y * 100) + '%',
-            width: (rect.width * 100) + '%',
-            height: (rect.height * 100) + '%',
-          }}
-        />
-      ))}
-    </span>
-  );
-  return (
-    <figure className="min-w-0">
-      {onSelect ? (
-        <button type="button" onClick={() => onSelect(sample.timestamp_ms)} className="block w-full text-left">
-          {image}
-        </button>
-      ) : image}
-      <figcaption className="readout mt-1.5">{formatSeconds(sample.timestamp_ms / 1000)}{highlights.length ? ' · highlighted region' : ''}</figcaption>
-    </figure>
-  );
-}
-
-function ReviewControls({ review, onDecision, disabled = false }) {
-  const [note, setNote] = useState(review?.note || '');
-  useEffect(() => setNote(review?.note || ''), [review?.note]);
-  const decision = review?.decision || 'pending';
-  return (
-    <div className="mt-3 space-y-2 border-t border-rule pt-3">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="eyebrow mr-1">Human review</span>
-        <span className={'text-xs font-medium ' + (decision === 'accepted' ? 'text-emerald-700' : decision === 'rejected' ? 'text-danger' : 'text-muted')}>
-          {titleCase(decision)}
-        </span>
-        <button type="button" disabled={disabled} onClick={() => onDecision('accepted', note)}
-          className={'rounded-input px-2.5 py-1 text-xs border ' + (decision === 'accepted' ? 'border-emerald-600 bg-emerald-500/10 text-emerald-800' : 'border-rule text-ink2 hover:bg-paper2') + ' disabled:opacity-50'}>
-          Accept
-        </button>
-        <button type="button" disabled={disabled} onClick={() => onDecision('rejected', note)}
-          className={'rounded-input px-2.5 py-1 text-xs border ' + (decision === 'rejected' ? 'border-danger bg-danger/10 text-danger' : 'border-rule text-ink2 hover:bg-paper2') + ' disabled:opacity-50'}>
-          Reject
-        </button>
-      </div>
-      <input
-        value={note}
-        onChange={(event) => setNote(event.target.value)}
-        placeholder="Optional review note"
-        aria-label="Optional review note"
-        maxLength={1000}
-        disabled={disabled}
-        className="input-field !py-2 text-xs max-w-xl"
-      />
-    </div>
-  );
-}
-
-function EvidenceStrip({ jobId, evidence = [], sampleById, onSelect, box = null, boxes = null }) {
-  const entries = Array.isArray(evidence) ? evidence : [];
-  if (!entries.length) return <p className="readout mt-2">No sampled evidence was attached to this finding.</p>;
-  return (
-    <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 gap-2">
-      {entries.slice(0, 3).map((item, index) => {
-        const sample = sampleById.get(item.asset_id);
-        return sample ? (
-          <EvidenceFrame
-            key={item.asset_id + '-' + item.timestamp_ms + '-' + index}
-            jobId={jobId}
-            sample={sample}
-            box={box}
-            boxes={boxes}
-            onSelect={onSelect}
-          />
-        ) : (
-          <span key={item.asset_id + '-' + item.timestamp_ms} className="readout">Evidence frame unavailable · {formatSeconds(item.timestamp_ms / 1000)}</span>
-        );
-      })}
-      {entries.length > 3 && <p className="readout col-span-full">+{entries.length - 3} additional evidence frames attached</p>}
-    </div>
-  );
-}
-
 export default function ReferenceTemplateLibrary() {
   const [jobs, setJobs] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -219,16 +103,12 @@ export default function ReferenceTemplateLibrary() {
   const [retryingAi, setRetryingAi] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [selectedJobId, setSelectedJobId] = useState(null);
-  const [showEvidence, setShowEvidence] = useState(false);
   const [selectedJobDetail, setSelectedJobDetail] = useState(null);
   const [reviewBusyKey, setReviewBusyKey] = useState('');
   const [savedTemplates, setSavedTemplates] = useState([]);
-  const [templateCompatibility, setTemplateCompatibility] = useState({});
-  const [compatibilityBusyIds, setCompatibilityBusyIds] = useState({});
-  const [compatibilityErrors, setCompatibilityErrors] = useState({});
+  const [deletingTemplateId, setDeletingTemplateId] = useState(null);
   const [savingDraft, setSavingDraft] = useState(false);
   const [draftSaveMessage, setDraftSaveMessage] = useState('');
-  const videoRef = useRef(null);
 
   const loadJobDetail = useCallback(async (jobId) => {
     if (!jobId) {
@@ -294,27 +174,24 @@ export default function ReferenceTemplateLibrary() {
   const deterministic = report?.deterministic || null;
   const rawVisual = report?.ai_report || null;
   const samples = deterministic?.samples || [];
-  const measurements = deterministic?.visual_measurements || [];
   const reviewByKey = useMemo(
     () => new Map((selectedJob?.review?.items || []).map((item) => [item.target_type + ':' + item.target_id, item])),
     [selectedJob?.review],
   );
   const visual = useMemo(
-    () => applyReviewCorrections(applyLocalBoundary(rawVisual, deterministic?.horizontal_boundary), reviewByKey),
-    [rawVisual, deterministic?.horizontal_boundary, reviewByKey],
+    () => {
+      const withBoundary = applyLocalBoundary(rawVisual, deterministic?.horizontal_boundary);
+      const withLocalFonts = withBoundary ? {...withBoundary, text_regions: (withBoundary.text_regions || []).map(region => ({
+        ...region, local_font_family: report?.local_font_matches?.[region.id],
+      }))} : withBoundary;
+      return applyReviewCorrections(withLocalFonts, reviewByKey);
+    },
+    [rawVisual, deterministic?.horizontal_boundary, report?.local_font_matches, reviewByKey],
   );
   const sampleById = useMemo(
     () => new Map(samples.map((sample) => [sample.asset_id, sample])),
     [samples],
   );
-  const seekReferenceFrame = useCallback((timestampMs) => {
-    const video = videoRef.current;
-    if (!video || !Number.isFinite(Number(timestampMs))) return;
-    video.currentTime = Math.max(0, Number(timestampMs) / 1000);
-    const playback = video.play();
-    if (playback && typeof playback.catch === 'function') playback.catch(() => {});
-  }, []);
-
   const submit = async (event) => {
     event.preventDefault();
     if (!file || submitting || !rightsConfirmed) return;
@@ -360,19 +237,21 @@ export default function ReferenceTemplateLibrary() {
     }
   };
 
-  const chooseLayout = async (compositionId) => {
+  const chooseCatalogLayout = async (layout) => {
     if (!selectedJobId || reviewBusyKey) return;
     const jobId = selectedJobId;
-    setReviewBusyKey('choose-layout');
+    setReviewBusyKey('catalog-layout');
     setError('');
     try {
-      const response = await apiJson('/api/template-analysis/jobs/' + jobId + '/layout', {
-        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ composition_id: compositionId }),
+      const response = await apiJson('/api/template-analysis/jobs/' + jobId + '/catalog-layout', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({layout}),
       });
       setSelectedJobDetail((detail) => detail?.id === jobId ? { ...detail, review: response.review } : detail);
+      await loadJobDetail(jobId);
+      return true;
     } catch (e) {
-      setError(templateRequestError('saving the layout choice', e, 'Could not save layout choice.'));
+      setError(templateRequestError('saving the catalog layout', e, 'Could not save layout.'));
+      return false;
     } finally {
       setReviewBusyKey('');
     }
@@ -411,49 +290,8 @@ export default function ReferenceTemplateLibrary() {
     }
   };
 
-  const updateReview = async (targetType, targetId, decision, note = '', correction) => {
-    if (!selectedJobId) return false;
-    const jobId = selectedJobId;
-    const key = targetType + ':' + targetId;
-    setReviewBusyKey(key);
-    try {
-      const payload = { target_type: targetType, target_id: String(targetId), decision, note };
-      if (correction !== undefined) payload.correction = correction;
-      const response = await apiJson('/api/template-analysis/jobs/' + jobId + '/review', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      setSelectedJobDetail((current) => current?.id === jobId
-        ? { ...current, review: response.review }
-        : current);
-      return true;
-    } catch (e) {
-      setError(e?.detail || e?.message || 'Could not save the review decision.');
-      return false;
-    } finally {
-      setReviewBusyKey('');
-    }
-  };
-
-  const inspectTemplateCompatibility = async (templateId) => {
-    setCompatibilityBusyIds((current) => ({ ...current, [templateId]: true }));
-    setCompatibilityErrors((current) => ({ ...current, [templateId]: '' }));
-    try {
-      const data = await apiJson('/api/template-library/templates/' + templateId + '/compatibility');
-      setTemplateCompatibility((current) => ({ ...current, [templateId]: data }));
-    } catch (e) {
-      setCompatibilityErrors((current) => ({
-        ...current,
-        [templateId]: e?.detail || e?.message || 'Could not inspect renderer compatibility.',
-      }));
-    } finally {
-      setCompatibilityBusyIds((current) => ({ ...current, [templateId]: false }));
-    }
-  };
-
   const saveDraftTemplate = async () => {
-    if (!selectedJob || savingDraft || !rawVisual) return;
+    if (!selectedJob || savingDraft || deletingTemplateId || (!rawVisual && !selectedJob.review?.layout)) return;
     setSavingDraft(true);
     setDraftSaveMessage('');
     try {
@@ -484,6 +322,27 @@ export default function ReferenceTemplateLibrary() {
     }
   };
 
+  const deleteSavedTemplate = async (template) => {
+    if (deletingTemplateId || savingDraft || !window.confirm(
+      'Delete "' + template.name + '" from the template library? Your source video, analysis and exported clips will stay.'
+    )) return;
+    setDeletingTemplateId(template.id);
+    setError('');
+    setDraftSaveMessage('');
+    try {
+      await apiJson('/api/template-library/templates/' + encodeURIComponent(template.id)
+        + '?revision=' + encodeURIComponent(template.revision), { method: 'DELETE' });
+      setSavedTemplates((current) => current.filter((item) => item.id !== template.id));
+      window.dispatchEvent(new Event('clippy:templates-changed'));
+      setDraftSaveMessage('Deleted "' + template.name + '" from the template library.');
+    } catch (e) {
+      if (e?.status === 404 || e?.status === 409) await loadSavedTemplates();
+      setError(templateRequestError('deleting the local template', e, 'Could not delete this template.'));
+    } finally {
+      setDeletingTemplateId(null);
+    }
+  };
+
   const cancel = async (jobId) => {
     try {
       const data = await apiJson('/api/template-analysis/jobs/' + jobId + '/cancel', { method: 'POST' });
@@ -501,9 +360,8 @@ export default function ReferenceTemplateLibrary() {
           <p className="eyebrow text-brass mb-2">WORKSPACE · REFERENCE ANALYSIS</p>
           <h1 className="font-display text-3xl text-ink">Templates</h1>
           <p className="text-muted mt-2 max-w-3xl">
-            Upload an already-edited video. Clippy extracts media facts, samples frames,
-            measures visual properties and can ask Gemini to describe the editing treatment.
-            This workbench analyzes references only; it does not change clip generation.
+            Upload an already-edited video to identify its layout and speech caption style.
+            Review the reference and save it as a template to use during clip generation.
           </p>
         </div>
         <button onClick={() => { load(); loadSavedTemplates(); if (selectedJobId) loadJobDetail(selectedJobId); }} disabled={loading} className="btn-ghost px-4 py-2 text-sm shrink-0">
@@ -555,7 +413,7 @@ export default function ReferenceTemplateLibrary() {
               <span className="font-medium">Enable Gemini visual analysis.</span>
               <span className="block text-xs text-muted mt-0.5">
                 Clippy sends bounded, resized sample frames and timestamps to Google, not the full source video.
-                Without this consent, only deterministic media and pixel measurements run.
+                Without this consent, Clippy only analyzes the video locally.
               </span>
             </span>
           </label>
@@ -581,69 +439,29 @@ export default function ReferenceTemplateLibrary() {
           </div>
           <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-2">
             {savedTemplates.map((template) => {
-              const compatibility = templateCompatibility[template.id];
+              const saved = buildSavedTemplateSummary(template);
               return (
                 <div key={template.id} className="rounded-input border border-rule p-3 min-w-0">
-                  <p className="text-sm font-medium text-ink truncate">{template.name}</p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-sm font-medium text-ink truncate">{template.name}</p>
+                    <button type="button" className="btn-ghost shrink-0 px-2 py-1 text-xs text-danger"
+                      disabled={Boolean(deletingTemplateId) || savingDraft}
+                      aria-label={'Delete template ' + template.name} onClick={() => deleteSavedTemplate(template)}>
+                      {deletingTemplateId === template.id ? 'Deleting...' : 'Delete'}
+                    </button>
+                  </div>
                   <p className="readout mt-1 truncate">{template.category} · revision {template.revision}</p>
                   <p className="text-[11px] text-muted mt-2">Local draft · {new Date(template.updated_at).toLocaleDateString()}</p>
-                  {template.analysis_limitations?.length > 0 && (
-                    <details className="mt-2 text-xs text-muted">
-                      <summary className="cursor-pointer font-medium text-ink">Analysis and conversion limitations ({template.analysis_limitations.length})</summary>
-                      <ul className="mt-2 list-disc pl-4 space-y-1">
-                        {template.analysis_limitations.map((limitation, index) => <li key={index}>{limitation}</li>)}
-                      </ul>
-                    </details>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => inspectTemplateCompatibility(template.id)}
-                    disabled={Boolean(compatibilityBusyIds[template.id])}
-                    className="btn-ghost mt-3 px-2.5 py-1.5 text-xs disabled:opacity-50"
-                  >
-                    {compatibilityBusyIds[template.id] ? 'Checking renderers…' : compatibility ? 'Refresh compatibility' : 'Check renderer compatibility'}
-                  </button>
-                  {compatibilityErrors[template.id] && (
-                    <p className="text-xs text-danger mt-2">{compatibilityErrors[template.id]}</p>
-                  )}
-                  {compatibility?.reports && (
-                    <div className="mt-3 space-y-2">
-                      {Object.entries(compatibility.reports).map(([backend, report]) => {
-                        const issues = [
-                          ...(report.approximate || []).map((item) => ({ ...item, level: 'approximate' })),
-                          ...(report.unsupported || []).map((item) => ({ ...item, level: 'unsupported' })),
-                        ];
-                        const statusTone = report.status === 'compatible'
-                          ? 'text-emerald-700'
-                          : report.status === 'partial' ? 'text-amber-700' : 'text-danger';
-                        return (
-                          <div key={backend} className="border-t border-rule pt-2">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="text-xs font-medium text-ink">{titleCase(backend)}</span>
-                              <span className={'text-[11px] font-medium ' + statusTone}>{titleCase(report.status)}</span>
-                            </div>
-                            <p className="readout mt-1">
-                              {(report.exact || []).length} exact · {(report.approximate || []).length} approximate · {(report.unsupported || []).length} unsupported
-                            </p>
-                            {issues.length > 0 ? (
-                              <ul className="mt-1.5 space-y-1">
-                                {issues.map((item) => (
-                                  <li key={item.feature} className="text-[11px] text-muted">
-                                    <strong className={item.level === 'unsupported' ? 'text-danger' : 'text-amber-700'}>
-                                      {titleCase(item.feature)} · {titleCase(item.level)}:
-                                    </strong>{' '}
-                                    {item.explanation}
-                                  </li>
-                                ))}
-                              </ul>
-                            ) : (
-                              <p className="text-[11px] text-muted mt-1">All requested recipe features are exact for this renderer.</p>
-                            )}
-                          </div>
-                        );
-                      })}
+                  <dl className="mt-3 space-y-2 text-xs text-muted">
+                    <div><dt className="font-medium text-ink">Layout</dt>
+                      <dd>{[saved.layout?.label, saved.layout?.split, saved.layout?.fit].filter(Boolean).join(' · ') || 'No saved layout preset'}</dd>
                     </div>
-                  )}
+                    <div><dt className="font-medium text-ink">Speech captions</dt>
+                      <dd>{saved.captions ? [saved.captions.position, saved.captions.font && ('Font setting: ' + saved.captions.font),
+                        saved.captions.fill && ('Text ' + saved.captions.fill), saved.captions.outline && ('Outline ' + saved.captions.outline)]
+                        .filter(Boolean).join(' · ') : 'Not saved'}</dd>
+                    </div>
+                  </dl>
                 </div>
               );
             })}
@@ -697,7 +515,6 @@ export default function ReferenceTemplateLibrary() {
                     <h2 className="text-xl font-semibold text-ink mt-1 break-words">{selectedJob.name || selectedJob.original_filename}</h2>
                     <p className="readout mt-1">{selectedJob.original_filename} · {formatBytes(selectedJob.source_size_bytes)}</p>
                     <video
-                      ref={videoRef}
                       className="mt-4 w-full max-h-[520px] rounded-input bg-black"
                       controls
                       playsInline
@@ -709,10 +526,10 @@ export default function ReferenceTemplateLibrary() {
                     <span className={'text-xs font-medium ' + ((STATUS[selectedJob.status] || STATUS.queued).tone)}>
                       {(STATUS[selectedJob.status] || STATUS.queued).label}
                     </span>
-                    {aiStatus === 'complete' && visual && (
+                    {((visual || selectedJob.review?.layout) && ['completed', 'partial'].includes(selectedJob.status)) && (
                       <button
                         onClick={saveDraftTemplate}
-                        disabled={savingDraft || Boolean(reviewBusyKey)}
+                        disabled={savingDraft || Boolean(reviewBusyKey) || Boolean(deletingTemplateId)}
                         title="Accept unreviewed findings and save them as a reusable local template"
                         className="btn-primary px-3 py-1.5 text-xs disabled:opacity-50"
                       >
@@ -736,7 +553,8 @@ export default function ReferenceTemplateLibrary() {
                   </div>
                 )}
                 {selectedJob.error && <p className="mt-3 text-sm text-danger">{selectedJob.error}</p>}
-                {aiStatus === 'complete' && visual && <p className="mt-3 text-xs text-muted">Saving accepts unreviewed findings. Your corrections and rejected findings are preserved.</p>}
+                {visual && <p className="mt-3 text-xs text-muted">Saving accepts available unreviewed findings. Your corrections and rejected findings are preserved.{aiStatus === 'partial' ? ' AI analysis remains partial.' : ''}</p>}
+                {!visual && selectedJob.review?.layout && <p className="mt-3 text-xs text-muted">The saved template will contain your chosen layout; AI-derived styles are unavailable.</p>}
                 {selectedJob.gemini_consent && deterministic?.samples?.length > 0 &&
                   ['partial','cancelled'].includes(selectedJob.status) &&
                   ['partial','failed','cancelled'].includes(aiStatus) && (
@@ -748,335 +566,12 @@ export default function ReferenceTemplateLibrary() {
                 )}
               </div>
 
-              {report && <div className="flex items-center justify-between rounded-input border border-rule px-4 py-3">
-                <h3 className="text-sm font-semibold text-ink">{showEvidence ? 'Analysis evidence' : 'Style summary'}</h3>
-                <button type="button" className="btn-ghost px-3 py-1 text-xs" aria-expanded={showEvidence}
-                  onClick={() => setShowEvidence(!showEvidence)}>{showEvidence ? 'Back to summary' : 'View evidence'}</button>
-              </div>}
-              {report && !showEvidence && <TemplateStyleCard jobId={selectedJob.id} visual={visual} reviewByKey={reviewByKey}
-                sampleById={sampleById} reviewBusyKey={reviewBusyKey} updateReview={updateReview} aiStatus={aiStatus} aiError={report.ai_error}
-                preferredLayoutId={selectedJob.review?.preferred_composition_id} chooseLayout={chooseLayout} />}
-              {showEvidence && <>
-              {deterministic && (
-                <>
-                  <div className="card p-5">
-                    <div className="flex items-center justify-between gap-3 mb-4">
-                      <h3 className="font-semibold text-ink">Technical analysis</h3>
-                      <span className="readout uppercase">{deterministic.status || 'unknown'} deterministic pass</span>
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
-                      {[
-                        ['Duration', formatSeconds(deterministic.technical?.duration_seconds)],
-                        ['Resolution', (deterministic.technical?.width || '—') + ' × ' + (deterministic.technical?.height || '—')],
-                        ['Frame rate', deterministic.technical?.frame_rate ? deterministic.technical.frame_rate.toFixed(2) + ' fps' : '—'],
-                        ['Codec', deterministic.technical?.video_codec || '—'],
-                        ['Hard-cut candidates', (deterministic.scene_boundaries_seconds || []).length],
-                        ['Frames sampled', samples.length],
-                        ['Audio', deterministic.technical?.has_audio ? 'Present' : 'Not detected'],
-                      ].map(([label, value]) => (
-                        <div key={label} className="rounded-input bg-paper2 p-3">
-                          <span className="readout block">{label}</span>
-                          <span className="text-sm text-ink font-medium mt-1 block">{value}</span>
-                        </div>
-                      ))}
-                    </div>
-                    <div className="mt-4">
-                      <p className="eyebrow mb-2">Processing completion</p>
-                      <p className="text-xs text-muted mb-2">These percentages show completed processing steps, not how much of the video was observed. Frame sampling is limited and can miss brief events.</p>
-                      <div className="grid sm:grid-cols-2 gap-2">
-                        {Object.entries(deterministic.coverage || {}).map(([key, value]) => (
-                          <div key={key} className="flex items-center gap-3 text-xs">
-                            <span className="text-muted w-36 shrink-0">{titleCase(key)}</span>
-                            <span className="h-1.5 bg-paper2 rounded-full flex-1 overflow-hidden"><span className="block h-full bg-brass" style={{ width: Math.round(value * 100) + '%' }} /></span>
-                            <span className="readout w-10 text-right">{Math.round(value * 100)}%</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  {samples.length > 0 && (
-                    <div className="card p-5">
-                      <h3 className="font-semibold text-ink mb-3">Sampled evidence frames</h3>
-                      <p className="text-xs text-muted mb-4">These are the actual frames used by analysis. Every AI finding must cite this evidence set.</p>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-                        {samples.map((sample) => <EvidenceFrame key={sample.asset_id} jobId={selectedJob.id} sample={sample} onSelect={seekReferenceFrame} />)}
-                      </div>
-                    </div>
-                  )}
-
-                  {measurements.length > 0 && (
-                    <div className="card p-5">
-                      <h3 className="font-semibold text-ink mb-3">Measured visual properties</h3>
-                      <div className="space-y-3">
-                        {measurements.map((measurement) => (
-                          <div key={measurement.timestamp_ms} className="flex flex-wrap items-center gap-3 border-b border-rule last:border-0 pb-3 last:pb-0">
-                            <span className="readout w-16">{formatSeconds(measurement.timestamp_ms / 1000)}</span>
-                            <div className="flex gap-1.5">
-                              {(measurement.dominant_colors || []).map((color) => (
-                                <span key={color.hex_color} title={color.hex_color + ' · ' + Math.round(color.proportion * 100) + '%'}
-                                  className="w-6 h-6 rounded-full border border-black/10" style={{ backgroundColor: color.hex_color }} />
-                              ))}
-                            </div>
-                            <span className="readout">Luminance {Math.round((measurement.mean_luminance || 0) * 100)}%</span>
-                            <span className="readout">Saturation {Math.round((measurement.mean_saturation || 0) * 100)}%</span>
-                            <span className="readout">Edge density {Math.round((measurement.edge_density || 0) * 100)}%</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
-
-              {report && (
-                <div className="card p-5 space-y-5">
-                  <div className="flex items-center justify-between gap-3">
-                    <h3 className="font-semibold text-ink">AI editing breakdown</h3>
-                    <span className={'text-xs ' + (aiStatus === 'complete' ? 'text-emerald-700' : aiStatus === 'failed' ? 'text-danger' : 'text-muted')}>
-                      {titleCase(aiStatus)}
-                    </span>
-                  </div>
-                  {visual ? (
-                    <>
-                      {aiStatus === 'partial' && (
-                        <div className="rounded-input bg-amber-500/10 p-3 text-sm text-ink">
-                          Showing findings from the passes that finished. {report.ai_error}
-                        </div>
-                      )}
-                      <div>
-                        <p className="text-sm text-ink leading-relaxed">{visual.summary || 'No summary returned.'}</p>
-                        {visual.visual_identity && <p className="text-sm text-muted mt-2">{visual.visual_identity}</p>}
-                        {visual.editorial_style && <p className="text-sm text-muted mt-2">{visual.editorial_style}</p>}
-                        {visual.overall_pacing && <p className="text-sm text-muted mt-2"><strong className="text-ink2">Pacing:</strong> {visual.overall_pacing}</p>}
-                        {visual.overview_evidence?.length > 0 && <EvidenceStrip jobId={selectedJob.id} evidence={visual.overview_evidence} sampleById={sampleById} onSelect={seekReferenceFrame} />}
-                        {visual.overview_evidence?.length > 0 && <ReviewControls key={selectedJob.id + '-overview-review'} review={reviewByKey.get('overview:overview')} onDecision={(decision, note) => updateReview('overview', 'overview', decision, note)} disabled={reviewBusyKey === 'overview:overview'} />}
-                        {visual.overview_evidence?.length > 0 && <TemplateFindingCorrectionEditor key={selectedJob.id + '-overview-correction'} targetType="overview" finding={visual} onSave={(patch) => updateReview('overview', 'overview', 'accepted', reviewByKey.get('overview:overview')?.note || '', patch)} disabled={reviewBusyKey === 'overview:overview'} />}
-                      </div>
-
-                      {visual.color_palette?.length > 0 && (
-                        <div>
-                          <h4 className="text-sm font-semibold text-ink mb-3">Observed style palette ({visual.color_palette.length})</h4>
-                          <div className="space-y-3">
-                            {visual.color_palette.map((item, index) => (
-                              <div key={item.hex_color + index} className="rounded-input border border-rule p-3">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="w-5 h-5 rounded-full border border-black/10" style={{ backgroundColor: item.hex_color }} />
-                                  <span className="text-xs text-ink2">{item.hex_color} · {titleCase(item.role)}</span>
-                                  <Confidence value={item.confidence} />
-                                </div>
-                                <EvidenceStrip jobId={selectedJob.id} evidence={item.evidence} sampleById={sampleById} onSelect={seekReferenceFrame} />
-                                <ReviewControls
-                                  key={selectedJob.id + '-palette-review-' + index}
-                                  review={reviewByKey.get('color_palette:' + index)}
-                                  onDecision={(decision, note) => updateReview('color_palette', String(index), decision, note)}
-                                  disabled={reviewBusyKey === 'color_palette:' + index}
-                                />
-                                <TemplateFindingCorrectionEditor key={selectedJob.id + '-palette-' + index} targetType="color_palette" finding={item} onSave={(patch) => updateReview('color_palette', String(index), 'accepted', reviewByKey.get('color_palette:' + index)?.note || '', patch)} disabled={reviewBusyKey === 'color_palette:' + index} />
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {visual.backgrounds?.length > 0 && (
-                        <div>
-                          <h4 className="text-sm font-semibold text-ink mb-3">Background treatment ({visual.backgrounds.length})</h4>
-                          <div className="space-y-2">
-                            {visual.backgrounds.map((item) => (
-                              <div key={item.id} className="rounded-input border border-rule p-3">
-                                <div className="flex justify-between gap-2"><span className="text-sm font-medium text-ink">{titleCase(item.kind)}</span><Confidence value={item.confidence} /></div>
-                                <p className="text-xs text-muted mt-1">{item.description}</p>
-                                {item.colors?.length > 0 && <div className="flex gap-1.5 mt-2">{item.colors.map((color, index) => <span key={color + index} className="w-5 h-5 rounded-full border border-black/10" style={{ backgroundColor: color }} />)}</div>}
-                                <EvidenceStrip jobId={selectedJob.id} evidence={item.evidence} sampleById={sampleById} onSelect={seekReferenceFrame} />
-                                <ReviewControls key={selectedJob.id + '-background-review-' + item.id} review={reviewByKey.get('backgrounds:' + item.id)} onDecision={(decision, note) => updateReview('backgrounds', item.id, decision, note)} disabled={reviewBusyKey === 'backgrounds:' + item.id} />
-                                <TemplateFindingCorrectionEditor key={selectedJob.id + '-background-' + item.id} targetType="backgrounds" finding={item} onSave={(patch) => updateReview('backgrounds', item.id, 'accepted', reviewByKey.get('backgrounds:' + item.id)?.note || '', patch)} disabled={reviewBusyKey === 'backgrounds:' + item.id} />
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {visual.compositions?.length > 0 && (
-                        <div>
-                          <h4 className="text-sm font-semibold text-ink mb-3">Composition and framing ({visual.compositions.length})</h4>
-                          <div className="space-y-2">
-                            {visual.compositions.map((item) => (
-                              <div key={item.id} className="rounded-input border border-rule p-3">
-                                <div className="flex justify-between gap-2"><span className="text-sm font-medium text-ink">{titleCase(item.kind)} · {titleCase(item.framing)}</span><Confidence value={item.confidence} /></div>
-                                <p className="text-xs text-muted mt-1">{item.description}</p>
-                                {item.subject_regions?.length > 0 && <div className="mt-2 space-y-1">{item.subject_regions.map((box, index) => <div key={index}><span className="readout">Subject {index + 1}: </span><BoxSummary box={box} /></div>)}</div>}
-                                <EvidenceStrip jobId={selectedJob.id} evidence={item.evidence} sampleById={sampleById} onSelect={seekReferenceFrame} boxes={item.subject_regions} />
-                                <ReviewControls key={selectedJob.id + '-composition-review-' + item.id} review={reviewByKey.get('compositions:' + item.id)} onDecision={(decision, note) => updateReview('compositions', item.id, decision, note)} disabled={reviewBusyKey === 'compositions:' + item.id} />
-                                <TemplateFindingCorrectionEditor key={selectedJob.id + '-composition-' + item.id} targetType="compositions" finding={item} onSave={(patch) => updateReview('compositions', item.id, 'accepted', reviewByKey.get('compositions:' + item.id)?.note || '', patch)} disabled={reviewBusyKey === 'compositions:' + item.id} />
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {visual.text_regions?.length > 0 && (
-                        <div>
-                          <h4 className="text-sm font-semibold text-ink mb-3">Typography and text placement ({visual.text_regions.length})</h4>
-                          <div className="space-y-3">
-                            {visual.text_regions.map((region) => (
-                              <article key={region.id} className="rounded-input border border-rule p-3">
-                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                  <span className="text-sm font-medium text-ink">{titleCase(region.role)}{region.visible_text ? ' · “' + region.visible_text + '”' : ''}</span>
-                                  <Confidence value={region.confidence} />
-                                </div>
-                                <div className="mt-2 grid sm:grid-cols-2 gap-3">
-                                  <div><span className="eyebrow block mb-1">Estimated frame position</span><BoxSummary box={region.box} /></div>
-                                  <div><span className="eyebrow block mb-1">Typography</span><span className="text-xs text-ink2">{region.typography?.weight || 'Unknown weight'} · {region.typography?.style || 'unknown style'} · {region.typography?.size_ratio ? (region.typography.size_ratio * 100).toFixed(1) + '% frame height' : 'size unknown'}</span></div>
-                                </div>
-                                <div className="mt-2 flex flex-wrap gap-2 text-xs">
-                                  {region.typography?.fill_color && <span className="readout">Fill {region.typography.fill_color}</span>}
-                                  {region.typography?.highlight_color && <span className="readout">Highlight {region.typography.highlight_color}</span>}
-                                  {region.typography?.outline_color && <span className="readout">Outline {region.typography.outline_color}</span>}
-                                  <span className="readout">Stroke {region.typography?.outline_strength || 'unknown'}</span>
-                                  <span className="readout">Shadow {region.typography?.shadow || 'unknown'}</span>
-                                  <span className="readout">Alignment {region.typography?.alignment || 'unknown'}</span>
-                                  <span className="readout">Animation {titleCase(region.animation || 'unknown')}</span>
-                                </div>
-                                {region.human_font_family && <p className="readout mt-2">Human-corrected font: {region.human_font_family}</p>}
-                                {region.typography?.font_candidates?.length > 0 && (
-                                  <div className="mt-3">
-                                    <span className="eyebrow block mb-1">Likely font candidates, ranked</span>
-                                    <div className="flex flex-wrap gap-2">
-                                      {region.typography.font_candidates.map((font, index) => (
-                                        <span key={font.family + index} className="rounded-input bg-paper2 px-2.5 py-1 text-xs text-ink2">{font.family} · {font.confidence}</span>
-                                      ))}
-                                    </div>
-                                  </div>
-                                )}
-                                {region.notes && <p className="text-xs text-muted mt-2">{region.notes}</p>}
-                                <p className="readout mt-2">Evidence: {(region.evidence || []).map((item) => formatSeconds(item.timestamp_ms / 1000)).join(', ')}</p>
-                                {region.first_seen_ms != null && region.last_seen_ms != null && (
-                                  <p className="readout mt-2">Observed visibility: {formatSeconds(region.first_seen_ms / 1000)}–{formatSeconds(region.last_seen_ms / 1000)}</p>
-                                )}
-                                {region.animation_notes && <p className="text-xs text-muted mt-2">{region.animation_notes}</p>}
-                                <EvidenceStrip jobId={selectedJob.id} evidence={region.evidence} sampleById={sampleById} onSelect={seekReferenceFrame} box={region.box} />
-                                  <ReviewControls key={selectedJob.id + '-text-review-' + region.id} review={reviewByKey.get('text_regions:' + region.id)} onDecision={(decision, note) => updateReview('text_regions', region.id, decision, note)} disabled={reviewBusyKey === 'text_regions:' + region.id} />
-                                  <TemplateFindingCorrectionEditor key={selectedJob.id + '-text-' + region.id} targetType="text_regions" finding={region} onSave={(patch) => updateReview('text_regions', region.id, 'accepted', reviewByKey.get('text_regions:' + region.id)?.note || '', patch)} disabled={reviewBusyKey === 'text_regions:' + region.id} />
-                            </article>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {visual.graphic_overlays?.length > 0 && (
-                        <div>
-                          <h4 className="text-sm font-semibold text-ink mb-3">Logos and graphic overlays ({visual.graphic_overlays.length})</h4>
-                          <div className="space-y-2">
-                            {visual.graphic_overlays.map((item) => (
-                              <div key={item.id} className="rounded-input border border-rule p-3">
-                                <div className="flex justify-between gap-2"><span className="text-sm font-medium text-ink">{titleCase(item.kind)}</span><Confidence value={item.confidence} /></div>
-                                <p className="text-xs text-muted mt-1">{item.description}</p>
-                                <BoxSummary box={item.box} />
-                                <EvidenceStrip jobId={selectedJob.id} evidence={item.evidence} sampleById={sampleById} onSelect={seekReferenceFrame} box={item.box} />
-                                <ReviewControls key={selectedJob.id + '-overlay-review-' + item.id} review={reviewByKey.get('graphic_overlays:' + item.id)} onDecision={(decision, note) => updateReview('graphic_overlays', item.id, decision, note)} disabled={reviewBusyKey === 'graphic_overlays:' + item.id} />
-                                <TemplateFindingCorrectionEditor key={selectedJob.id + '-overlay-' + item.id} targetType="graphic_overlays" finding={item} onSave={(patch) => updateReview('graphic_overlays', item.id, 'accepted', reviewByKey.get('graphic_overlays:' + item.id)?.note || '', patch)} disabled={reviewBusyKey === 'graphic_overlays:' + item.id} />
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {visual.effects?.length > 0 && (
-                        <div>
-                          <h4 className="text-sm font-semibold text-ink mb-3">Effects and motion ({visual.effects.length})</h4>
-                          <div className="space-y-2">
-                            {visual.effects.map((item) => (
-                              <div key={item.id} className="rounded-input border border-rule p-3">
-                                <div className="flex justify-between gap-2"><span className="text-sm font-medium text-ink">{titleCase(item.kind)}</span><Confidence value={item.confidence} /></div>
-                                <p className="text-xs text-muted mt-1">{item.description}</p>
-                                {item.start_ms != null && item.end_ms != null && <p className="readout mt-2">{formatSeconds(item.start_ms / 1000)}–{formatSeconds(item.end_ms / 1000)}</p>}
-                                <EvidenceStrip jobId={selectedJob.id} evidence={item.evidence} sampleById={sampleById} onSelect={seekReferenceFrame} />
-                                <ReviewControls key={selectedJob.id + '-effect-review-' + item.id} review={reviewByKey.get('effects:' + item.id)} onDecision={(decision, note) => updateReview('effects', item.id, decision, note)} disabled={reviewBusyKey === 'effects:' + item.id} />
-                                <TemplateFindingCorrectionEditor key={selectedJob.id + '-effect-' + item.id} targetType="effects" finding={item} onSave={(patch) => updateReview('effects', item.id, 'accepted', reviewByKey.get('effects:' + item.id)?.note || '', patch)} disabled={reviewBusyKey === 'effects:' + item.id} />
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {visual.transitions?.length > 0 && (
-                        <div>
-                          <h4 className="text-sm font-semibold text-ink mb-3">Transitions ({visual.transitions.length})</h4>
-                          <div className="space-y-3">
-                            {visual.transitions.map((item) => (
-                              <div key={item.id} className="rounded-input border border-rule p-3">
-                                <div className="flex flex-wrap items-start justify-between gap-3">
-                                  <div>
-                                    <span className="text-sm font-medium text-ink">{titleCase(item.kind)}</span>
-                                    <p className="readout mt-1">Around {formatSeconds(item.at_ms / 1000)} {item.duration_ms != null ? '· ' + item.duration_ms + ' ms' : ''}</p>
-                                    {item.notes && <p className="text-xs text-muted mt-1">{item.notes}</p>}
-                                  </div>
-                                  <Confidence value={item.confidence} />
-                                </div>
-                                <EvidenceStrip jobId={selectedJob.id} evidence={item.evidence} sampleById={sampleById} onSelect={seekReferenceFrame} />
-                                <ReviewControls
-                                  key={selectedJob.id + '-transition-review-' + item.id}
-                                  review={reviewByKey.get('transitions:' + item.id)}
-                                  onDecision={(decision, note) => updateReview('transitions', item.id, decision, note)}
-                                  disabled={reviewBusyKey === 'transitions:' + item.id}
-                                />
-                                <TemplateFindingCorrectionEditor key={selectedJob.id + '-transition-' + item.id} targetType="transitions" finding={item} onSave={(patch) => updateReview('transitions', item.id, 'accepted', reviewByKey.get('transitions:' + item.id)?.note || '', patch)} disabled={reviewBusyKey === 'transitions:' + item.id} />
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {visual.scenes?.length > 0 && (
-                        <div>
-                          <h4 className="text-sm font-semibold text-ink mb-3">Scene and editorial breakdown ({visual.scenes.length})</h4>
-                          <div className="space-y-2">
-                            {visual.scenes.map((scene) => (
-                              <div key={scene.index + '-' + scene.start_ms} className="rounded-input border border-rule p-3">
-                                <div className="flex justify-between gap-2"><span className="text-sm font-medium text-ink">Scene {scene.index + 1}</span><span className="readout">{formatSeconds(scene.start_ms / 1000)}–{formatSeconds(scene.end_ms / 1000)}</span></div>
-                                <p className="text-xs text-muted mt-1">{scene.description}</p>
-                                <p className="readout mt-2">{titleCase(scene.content_type)} · {titleCase(scene.mood)} mood · {titleCase(scene.energy)} energy · {titleCase(scene.editorial_role)}</p>
-                                <div className="mt-2"><Confidence value={scene.confidence} /></div>
-                                <EvidenceStrip jobId={selectedJob.id} evidence={scene.evidence} sampleById={sampleById} onSelect={seekReferenceFrame} />
-                                <ReviewControls key={selectedJob.id + '-scene-review-' + scene.index} review={reviewByKey.get('scenes:' + scene.index)} onDecision={(decision, note) => updateReview('scenes', String(scene.index), decision, note)} disabled={reviewBusyKey === 'scenes:' + scene.index} />
-                                <TemplateFindingCorrectionEditor key={selectedJob.id + '-scene-' + scene.index} targetType="scenes" finding={scene} onSave={(patch) => updateReview('scenes', String(scene.index), 'accepted', reviewByKey.get('scenes:' + scene.index)?.note || '', patch)} disabled={reviewBusyKey === 'scenes:' + scene.index} />
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {visual.limitations?.length > 0 && (
-                        <div className="rounded-input bg-amber-500/10 p-3">
-                          <h4 className="text-xs font-semibold text-ink mb-2">AI analysis limitations</h4>
-                          <ul className="list-disc pl-5 text-xs text-muted space-y-1">{visual.limitations.map((note, i) => <li key={i}>{note}</li>)}</ul>
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    <div className="text-sm text-muted">
-                      {report.ai_error || (
-                        aiStatus === 'running' || aiStatus === 'pending'
-                          ? 'Gemini is interpreting the sampled evidence. The deterministic analysis above is already available.'
-                          : aiStatus === 'not_consented'
-                            ? 'Gemini was not enabled for this job. Deterministic media analysis is still available above.'
-                            : aiStatus === 'cancelled'
-                              ? 'Gemini interpretation was cancelled. The deterministic analysis remains available above.'
-                              : 'No AI report was produced for this job.'
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {deterministic?.limitations?.length > 0 && (
-                <div className="rounded-input bg-amber-500/10 p-4">
-                  <h3 className="text-xs font-semibold text-ink mb-2">Deterministic analysis limitations</h3>
-                  <ul className="list-disc pl-5 text-xs text-muted space-y-1">{deterministic.limitations.map((item, index) => <li key={index}>{item}</li>)}</ul>
-                </div>
-              )}
-              </>}
+              {report && <TemplateStyleCard key={selectedJob.id} jobId={selectedJob.id} visual={visual} reviewByKey={reviewByKey}
+                sampleById={sampleById} boundary={deterministic?.horizontal_boundary}
+                reviewBusyKey={reviewBusyKey} aiStatus={aiStatus} aiError={report.ai_error}
+                catalogLayout={selectedJob.review?.layout} suggestedLayout={selectedJob.suggested_layout}
+                canChangeLayout={['completed', 'partial'].includes(selectedJob.status) && !savingDraft}
+                chooseCatalogLayout={chooseCatalogLayout} />}
             </>
           )}
         </section>

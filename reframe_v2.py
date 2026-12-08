@@ -35,24 +35,70 @@ from ffmpeg_threads import popen_ffmpeg, run_ffmpeg
 ANALYSIS_MAX_WIDTH = 640
 
 
-def reference_inset_scenes(video_path, scene_boundaries, strategies):
-    """Apply the reference's camera layout only where a stable inset exists."""
+def reference_inset_scenes(video_path, scene_boundaries, strategies, diagnostics=None):
+    """Plan the template from scene-local evidence, with bounded verification."""
+    scenes = [(i, s, e) for i, (s, e) in enumerate(scene_boundaries) if e > s]
+    rows, result, groups = {}, {}, []
+    verification_budget = 3
+    calls = 0
     try:
-        box = camera_inset.detect(video_path)
-        if not box:
-            return {}
-        if camera_inset.confirm_webcam(video_path, box) is not True:
-            print("   ℹ️ The detected corner region was not confirmed as a live camera.")
-            return {}
-        result = {}
-        for index, (start, end) in enumerate(scene_boundaries):
-            if end > start and camera_inset.present_in_scene(video_path, box, start, end):
-                strategies[index] = "INSET"
-                result[start] = box
-        return result
+        for i, start, end in scenes:
+            row = rows[i] = {'start_frame': start, 'end_frame': end,
+                             'outcome': 'candidate_not_found'}
+            box = camera_inset.detect(video_path, samples=5, start_frame=start, end_frame=end,
+                                      template_scene=True)
+            if box is None:
+                continue
+            row['candidate'] = list(box)
+            if not camera_inset.present_in_scene(video_path, box, start, end):
+                row['outcome'] = 'not_observed'
+                continue
+            row['outcome'] = 'verification_budget'
+            proposal = (i, start, end, box)
+            for group in groups:
+                if camera_inset.same_inset_region(box, group[0][3]):
+                    group.append(proposal)
+                    break
+            else:
+                groups.append([proposal])
+
+        # All scenes have been searched. Spend calls on proposals that can
+        # cover the most scenes; duration is only a tie-breaker.
+        groups.sort(key=lambda g: (len(g), sum(e - s for _, s, e, _ in g)), reverse=True)
+        for group in groups:
+            if calls >= verification_budget:
+                break
+            # Verify the strongest sample of a recurring crop, then require
+            # independent local support before carrying it to any other shot.
+            i, start, end, box = max(group, key=lambda item: item[2] - item[1])
+            calls += 1
+            confirmed = camera_inset.confirm_webcam(video_path, box, start_frame=start, end_frame=end)
+            verdict = ('present' if confirmed is True else
+                       'candidate_rejected' if confirmed is False else 'verification_uncertain')
+            for idx, s, e, local_box in group:
+                if confirmed is True:
+                    if idx == i or box == local_box or camera_inset.present_in_scene(video_path, box, s, e):
+                        strategies[idx] = 'INSET'
+                        result[s] = box
+                        rows[idx]['selected'] = list(box)
+                        rows[idx]['outcome'] = 'present'
+                    else:
+                        rows[idx]['outcome'] = 'not_observed'
+                else:
+                    rows[idx]['outcome'] = verdict
+        outcome = 'confirmed' if result else 'no_verified_scene'
     except Exception as error:
-        print(f"   ⚠️ Reference camera detection unavailable ({error}); using the source layout.")
-        return {}
+        # Do not leave a strategy pointing at an incomplete plan.
+        for i, s, _ in scenes:
+            if s in result:
+                strategies[i] = 'WIDE'
+        result.clear()
+        outcome = 'detection_unavailable'
+        print(f"Reference camera detection unavailable ({type(error).__name__}); using the source layout.")
+    if diagnostics is not None:
+        diagnostics.update(outcome=outcome, verification_calls=calls,
+                           scenes=list(rows.values()))
+    return result
 
 
 # Short-form platforms (TikTok / Reels / Shorts) expect a 1080-wide vertical
@@ -188,6 +234,29 @@ def general_filtergraph(out_w, out_h, content_h=None, orig_w=None, orig_h=None, 
     )
 
 
+def picture_in_picture_filtergraph(orig_w, orig_h, out_w, out_h, box, corner, width_percent,
+                                   template_background=None):
+    """Overlay a confirmed camera crop on the full, fitted source frame."""
+    base = general_filtergraph(out_w, out_h, full_width_content_height(orig_w, orig_h, out_w),
+                               template_background=template_background)
+    base = base.replace('[0:v]split=2[bga][fga];', '[0:v]split=3[bga][fga][ca];', 1)
+    base = base.removesuffix('[v]') + '[base];'
+    x, y, w, h = (int(value) for value in box)
+    x, y = max(0, min(x, orig_w - 2)), max(0, min(y, orig_h - 2))
+    w = max(2, min(w, orig_w - x)) // 2 * 2
+    h = max(2, min(h, orig_h - y)) // 2 * 2
+    camera_w = max(2, int(out_w * width_percent / 100) // 2 * 2)
+    camera_h = max(2, int(camera_w * h / w) // 2 * 2)
+    if camera_h > out_h:
+        camera_h = out_h // 2 * 2
+        camera_w = max(2, int(camera_h * w / h) // 2 * 2)
+    margin = max(0, int(out_w * .02))
+    px = margin if corner.endswith('left') else max(0, out_w - camera_w - margin)
+    py = margin if corner.startswith('top') else max(0, out_h - camera_h - margin)
+    return (base + f'[ca]crop=w={w}:h={h}:x={x}:y={y},scale={camera_w}:{camera_h}[cam];'
+            f'[base][cam]overlay=x={px}:y={py},setsar=1[v]')
+
+
 # --- analysis ---------------------------------------------------------------
 
 def apply_crop_overrides(xs, strategies, scene_boundaries, overrides,
@@ -273,7 +342,7 @@ def apply_crop_overrides(xs, strategies, scene_boundaries, overrides,
 
 
 # Layouts whose crop is fixed for the whole scene: no camera trajectory.
-_STATIC_LAYOUTS = ('GENERAL', 'SPLIT', 'SCREENCAST', 'WIDE', 'INSET', 'ALTERNATE')
+_STATIC_LAYOUTS = ('GENERAL', 'SPLIT', 'SIDE_BY_SIDE', 'SCREENCAST', 'WIDE', 'INSET', 'PICTURE_IN_PICTURE', 'ALTERNATE')
 
 # Decode only the frames the trajectory runs a detector on (see
 # _detection_frames). SPARSE_TRAJECTORY=0 pipes every frame again.
@@ -654,7 +723,10 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
     # that begin past the last decoded frame, and those get dropped).
     splits = {}
     split_scene_of = {}
-    detected_splits = {} if passthrough else split_layout.detect_split_scenes(
+    explicit_speaker_stack = (template_layout is not None
+                              and template_layout.kind in ('two_speakers_stacked', 'two_speakers_side_by_side')
+                              and not force_strategy and not passthrough)
+    detected_splits = {} if passthrough or explicit_speaker_stack else split_layout.detect_split_scenes(
         input_video, scenes, strategies)
     for scene_idx, centres in detected_splits.items():
         strategies[scene_idx] = 'SPLIT'
@@ -751,13 +823,33 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
         print(f"   📹 Camera-inset layout on {inset_count} scene(s)")
 
     template_insets = {}
+    inset_diagnostics = {}
     if template_layout is not None and not passthrough and not force_strategy:
-        template_insets = reference_inset_scenes(input_video, scene_boundaries, strategies)
-        insets.update(template_insets)
-        for start_f in template_insets:
-            splits.pop(start_f, None)
-        if not template_insets:
-            print("   ℹ️ No camera inset detected; adapting the template to the source layout.")
+        kind = template_layout.kind
+        if kind in ('camera_above_content', 'camera_below_content', 'full_frame', 'two_speakers_stacked', 'two_speakers_side_by_side', 'picture_in_picture'):
+            # Preserve the whole content when no camera is confirmed; tracking a
+            # face can otherwise crop away the gameplay the template expects.
+            strategies[:] = ['WIDE'] * len(scenes)
+            focus_crops.clear()
+            splits.clear()
+            if kind in ('two_speakers_stacked', 'two_speakers_side_by_side'):
+                try:
+                    pairs = split_layout.detect_split_scenes(
+                        input_video, scenes, ['GENERAL'] * len(scenes), force=True)
+                    for scene_idx, centres in pairs.items():
+                        strategies[scene_idx] = 'SPLIT' if kind == 'two_speakers_stacked' else 'SIDE_BY_SIDE'
+                        splits[scene_boundaries[scene_idx][0]] = centres
+                except Exception as error:
+                    print(f"   ⚠️ Two-speaker detection unavailable ({error}); showing the full source frame.")
+            elif kind != 'full_frame':
+                template_insets = reference_inset_scenes(input_video, scene_boundaries, strategies, inset_diagnostics)
+                insets.update(template_insets)
+                if kind == 'picture_in_picture':
+                    for scene_idx, (start_f, _end_f) in enumerate(scene_boundaries):
+                        if start_f in template_insets:
+                            strategies[scene_idx] = 'PICTURE_IN_PICTURE'
+                if not template_insets:
+                    print("   ℹ️ Camera not confirmed; showing the full source frame.")
 
     # The crop geometry comes from the SOURCE dims only — SmoothedCameraman
     # derives crop_width/crop_height from video_width/video_height and never
@@ -821,7 +913,12 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
                     orig_w, orig_h, out_w, out_h, insets.get(start_f, inset),
                     camera_ratio=template_layout.camera_ratio if start_f in template_insets else None,
                     camera_on_top=template_layout.camera_on_top if start_f in template_insets else False,
-                    template_background=template_background)
+                    template_background=template_background,
+                    content_fit=template_layout.content_fit if start_f in template_insets else 'unknown')
+            elif strategy == 'PICTURE_IN_PICTURE':
+                graph = picture_in_picture_filtergraph(orig_w, orig_h, out_w, out_h,
+                    template_insets[start_f], template_layout.pip_corner, template_layout.pip_width_percent,
+                    template_background)
             elif strategy == 'SCREENCAST':
                 graph = screencast_layout.screencast_filtergraph(
                     orig_w, orig_h, out_w, out_h, screencasts[start_f])
@@ -836,6 +933,10 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
             elif strategy == 'SPLIT':
                 left, right = splits[start_f]
                 graph = split_layout.split_filtergraph(
+                    orig_w, orig_h, out_w, out_h, left, right)
+            elif strategy == 'SIDE_BY_SIDE':
+                left, right = splits[start_f]
+                graph = split_layout.side_by_side_filtergraph(
                     orig_w, orig_h, out_w, out_h, left, right)
             elif strategy == 'GENERAL':
                 graph = general_filtergraph(out_w, out_h,
@@ -901,6 +1002,7 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
 
     # Tell the caption pass which stretches are stacked (see layout_ranges).
     layout_ranges.write(final_output_video,
-                        [(s / fps, e / fps, strategy) for s, e, strategy in ranges])
+                        [(s / fps, e / fps, strategy) for s, e, strategy in ranges],
+                        diagnostics=inset_diagnostics or None)
     print(f"   ✅ Clip saved to {final_output_video}")
     return True

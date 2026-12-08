@@ -815,6 +815,28 @@ def test_template_service_resolves_uploaded_font_and_passes_caption_context(tmp_
     assert Path(adapter.kwargs["hook_font_path"]).read_bytes() == payload
 
 
+def test_template_service_passes_installed_caption_font_to_renderer(tmp_path, monkeypatch):
+    from template_system.adapters import font_lookup
+    from template_system.adapters.python_ffmpeg import RenderResult
+    from template_system.capabilities import check_compatibility
+    font = tmp_path / 'UserFont.ttf'
+    font.write_bytes(b'font')
+    monkeypatch.setattr(font_lookup, 'windows_font', lambda family: (font, False))
+    storage = LocalTemplateStorage(tmp_path / 'library')
+    template = TemplateDocument(id='tpl_userfont01', name='User font',
+        recipe=TemplateRecipe.model_validate({'captions': {'enabled': True, 'font_family': 'User Font'}}))
+    storage.create(template)
+    class Adapter:
+        def render(self, source, output, recipe, **kwargs):
+            self.kwargs = kwargs
+            return RenderResult(output_path=Path(output), source_fingerprint='source', output_fingerprint='output',
+                duration_seconds=1, width=360, height=640, frame_rate=24, has_audio=False,
+                compatibility=check_compatibility(recipe, 'python_ffmpeg'))
+    adapter = Adapter()
+    TemplateApplicationService(storage, adapter=adapter).apply(template.id, tmp_path / 'source.mp4', tmp_path / 'out.mp4')
+    assert adapter.kwargs['font_path'] == font
+
+
 def test_template_service_resolves_uploaded_image_overlay_asset(tmp_path):
     import hashlib
     from io import BytesIO
@@ -943,13 +965,12 @@ def test_template_service_resolves_uploaded_text_overlay_font(tmp_path):
     assert Path(font_path).read_bytes() == payload
 
 
-def test_adapter_rejects_custom_caption_anchors_instead_of_ignoring_them():
+def test_adapter_supports_custom_caption_anchors():
     recipe = TemplateRecipe.model_validate({
         "captions": {"enabled": True, "anchor_x": 0.4},
     })
 
-    with pytest.raises(RendererCompatibilityError, match="unsupported"):
-        PythonFFmpegAdapter().preflight(recipe)
+    assert not PythonFFmpegAdapter().preflight(recipe).unsupported
 
 
 def test_adapter_marks_nondefault_caption_line_count_as_approximate():

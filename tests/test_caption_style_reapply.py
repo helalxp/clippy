@@ -99,6 +99,19 @@ def test_burn_maps_the_recorded_fields(tmp_path, monkeypatch):
     assert burn["font_name"] == "Noto Serif" and burn["fontsize"] == 20
 
 
+def test_burn_retains_template_anchor_when_reapplying(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(app_module, "generate_ass",
+                        lambda t, s, e, path, **kw: seen.update(kw) or True)
+    monkeypatch.setattr(app_module, "burn_subtitles", lambda *args, **kw: None)
+    assert app_module._burn_caption_style(
+        "in.mp4", "out.mp4", str(tmp_path / "s.ass"), TRANSCRIPT, 10, 12,
+        {**STYLE, "anchor": [0.501, 0.296], "canvas_aspect": 9 / 16},
+        split_ranges=[(0, 2)])
+    assert seen["anchor"] == [0.501, 0.296]
+    assert seen["canvas_aspect"] == 9 / 16
+
+
 def test_classic_style_writes_an_srt(tmp_path, monkeypatch):
     srt = {}
     monkeypatch.setattr(app_module, "generate_srt",

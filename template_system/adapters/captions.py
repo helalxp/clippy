@@ -21,8 +21,6 @@ def write_caption_ass(
     uses PlayResY=288 units. This adapter is the only place that converts
     between those coordinate systems.
     """
-    if caption.position == "custom":
-        raise ValueError("custom caption positioning is not supported by the first FFmpeg caption adapter")
     if not isinstance(transcript, dict) or not transcript.get("segments"):
         return False
 
@@ -78,6 +76,10 @@ def write_caption_ass(
         uppercase=caption.uppercase,
         margin_v=margin_v,
         split_ranges=split_ranges,
+        anchor=(caption.anchor_x, caption.anchor_y) if (
+            caption.position == "custom" or caption.anchor_x != 0.5 or caption.anchor_y != 0.82
+        ) else None,
+        canvas_aspect=canvas.width / canvas.height,
         reveal=caption.reveal_by_word,
         shadow=shadow,
     )

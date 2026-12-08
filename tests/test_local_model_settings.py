@@ -2,6 +2,27 @@ import json
 
 import pytest
 
+
+def test_whisper_gpu_preference_is_independent_and_optional(tmp_path, monkeypatch):
+    import clippy_local_models as local
+    from subtitles import get_whisper_config
+
+    monkeypatch.setattr(local, "settings_path", lambda: tmp_path / "settings.json")
+    monkeypatch.setenv("CLIPPY_DESKTOP_MODE", "1")
+    monkeypatch.delenv("WHISPER_DEVICE", raising=False)
+    monkeypatch.delenv("WHISPER_COMPUTE", raising=False)
+    monkeypatch.delenv("CLIPPY_WHISPER_GPU", raising=False)
+    assert get_whisper_config()["device"] == "cpu"
+    local.update_whisper_preferences(hardware_acceleration=True)
+    assert get_whisper_config()["device"] == "cuda"
+    local.save_whisper_selection(model_size="tiny")
+    assert local.whisper_hardware_acceleration()
+    monkeypatch.setenv("CLIPPY_WHISPER_GPU", "0")
+    assert get_whisper_config()["device"] == "cpu"
+    monkeypatch.setenv("WHISPER_DEVICE", "auto")
+    assert get_whisper_config()["device"] == "auto"
+
+
 import clippy_local_models as models
 
 

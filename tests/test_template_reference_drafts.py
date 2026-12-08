@@ -29,6 +29,12 @@ from template_system.reviews import ReviewDecisionRequest, apply_review_decision
 from template_system.storage import LocalTemplateStorage
 
 
+@pytest.fixture(autouse=True)
+def no_font_network(monkeypatch):
+    from template_system.adapters import google_fonts
+    monkeypatch.setattr(google_fonts, "download_font_bounded", lambda _family, **kwargs: None)
+
+
 def _create_reviewable_job(tmp_path):
     store = AnalysisJobStore(tmp_path / "analysis")
     staged = store.new_upload_path(".mp4")
@@ -115,6 +121,140 @@ def _create_reviewable_job(tmp_path):
     return store, job, report
 
 
+def test_concurrent_finding_corrections_preserve_both_changes(tmp_path, monkeypatch):
+    import threading
+    store, job, _ = _create_reviewable_job(tmp_path)
+    original_get_review = store.get_review
+    first_read, second_done = threading.Event(), threading.Event()
+    errors = []
+
+    def coordinated_read(job_id):
+        review = original_get_review(job_id)
+        if threading.current_thread().name == 'first-correction':
+            first_read.set()
+            second_done.wait(0.5)
+        return review
+
+    monkeypatch.setattr(store, 'get_review', coordinated_read)
+    def update(correction, done=None):
+        try:
+            apply_review_decision(store, job['id'], ReviewDecisionRequest(
+                target_type='text_regions', target_id='caption-main', decision='accepted',
+                correction={'typography': correction}))
+        except Exception as error:
+            errors.append(error)
+        finally:
+            if done:
+                done.set()
+
+    first = threading.Thread(target=update, args=({'font_family': 'Montserrat'},), name='first-correction')
+    second = threading.Thread(target=update, args=({'fill_color': '#33AAFF'}, second_done))
+    first.start()
+    assert first_read.wait(5)
+    second.start()
+    first.join(5)
+    second.join(5)
+    assert not first.is_alive() and not second.is_alive() and not errors
+    item = next(item for item in original_get_review(job['id'])['items'] if item['target_id'] == 'caption-main')
+    assert item['correction']['typography'] == {'font_family': 'Montserrat', 'fill_color': '#33AAFF'}
+
+
+def test_catalog_layout_alone_can_be_saved_and_reopened(tmp_path):
+    store, job, _ = _create_reviewable_job(tmp_path)
+    chosen = {"kind": "camera_above_content", "top_percent": 40}
+    store.choose_catalog_layout(job["id"], chosen)
+    storage = LocalTemplateStorage(tmp_path / "templates")
+    document = save_reviewed_reference_template(store, storage, job["id"])
+    _, report_path = storage.get_asset(storage.get(document.id).id, "reference_report")
+    assert json.loads(report_path.read_text(encoding="utf-8"))["review"]["layout"] == {**chosen, "content_fit": "cover"}
+
+
+def test_pip_geometry_survives_template_save_and_reopen(tmp_path):
+    store, job, _ = _create_reviewable_job(tmp_path)
+    chosen = {"kind": "picture_in_picture", "top_percent": None,
+              "pip_corner": "top_left", "pip_width_percent": 35}
+    store.choose_catalog_layout(job["id"], chosen)
+    storage = LocalTemplateStorage(tmp_path / "templates")
+    document = save_reviewed_reference_template(store, storage, job["id"])
+    _, report_path = storage.get_asset(storage.get(document.id).id, "reference_report")
+    assert json.loads(report_path.read_text(encoding="utf-8"))["review"]["layout"] == chosen
+
+
+def test_manual_catalog_can_be_saved_when_ai_is_unavailable(tmp_path):
+    store, job, _ = _create_reviewable_job(tmp_path)
+    wrapper = store.get_report(job["id"])
+    wrapper.update(ai_status="failed", ai_report=None)
+    store.save_report(job["id"], wrapper)
+    chosen = {"kind": "camera_above_content", "top_percent": 40}
+    store.choose_catalog_layout(job["id"], chosen)
+    storage = LocalTemplateStorage(tmp_path / "templates")
+    document = save_reviewed_reference_template(store, storage, job["id"])
+    _, report_path = storage.get_asset(document.id, "reference_report")
+    archive = json.loads(report_path.read_text(encoding="utf-8"))
+    assert archive["review"]["layout"] == {**chosen, "content_fit": "cover"}
+    assert any("unavailable" in item.lower() for item in document.analysis.limitations)
+
+
+def test_accepted_analysis_catalog_and_measured_split_survive_template_save(tmp_path):
+    store, job, report = _create_reviewable_job(tmp_path)
+    frame = EvidenceFrame(asset_id="reference_frame_001", timestamp_ms=1000)
+    composition = CompositionObservation(id="layout", kind="stacked", catalog_kind="camera_above_content",
+                                         description="Camera above game", evidence=[frame], confidence="high")
+    wrapper = store.get_report(job["id"])
+    wrapper["ai_report"] = report.model_copy(update={"compositions": [composition]}).model_dump(mode="json")
+    wrapper["deterministic"]["horizontal_boundary"] = {"top_percent": 40}
+    store.save_report(job["id"], wrapper)
+    apply_review_decision(store, job["id"], ReviewDecisionRequest(
+        target_type="compositions", target_id="layout", decision="accepted"))
+    storage = LocalTemplateStorage(tmp_path / "templates")
+    document = save_reviewed_reference_template(store, storage, job["id"])
+    _, report_path = storage.get_asset(document.id, "reference_report")
+    assert json.loads(report_path.read_text(encoding="utf-8"))["review"]["layout"] == {
+        "kind": "camera_above_content", "top_percent": 40, "content_fit": "cover"}
+
+
+def test_gaming_mislabel_and_measured_split_survive_save_and_reopen(tmp_path, monkeypatch):
+    from template_system.generation import read_reference_layout
+    monkeypatch.setattr('template_system.layout_measurement.infer_panel_fit', lambda *args: 'cover')
+    store, job, report = _create_reviewable_job(tmp_path)
+    frame = EvidenceFrame(asset_id='reference_frame_001', timestamp_ms=1000)
+    composition = CompositionObservation(id='layout', kind='stacked', catalog_kind='two_speakers_stacked',
+        description='A webcam view on top and gameplay on the bottom.', evidence=[frame], confidence='high')
+    wrapper = store.get_report(job['id'])
+    wrapper['ai_report'] = report.model_copy(update={'compositions': [composition]}).model_dump(mode='json')
+    wrapper['deterministic']['horizontal_boundary'] = {'top_percent': 29}
+    store.save_report(job['id'], wrapper)
+    apply_review_decision(store, job['id'], ReviewDecisionRequest(
+        target_type='compositions', target_id='layout', decision='accepted'))
+    storage = LocalTemplateStorage(tmp_path / 'templates')
+    document = save_reviewed_reference_template(store, storage, job['id'])
+    _, report_path = storage.get_asset(document.id, 'reference_report')
+    assert json.loads(report_path.read_text(encoding='utf-8'))['review']['layout'] == {
+        'kind': 'camera_above_content', 'top_percent': 29, 'content_fit': 'cover'}
+    layout = read_reference_layout(storage, document.id)
+    assert layout.kind == 'camera_above_content'
+    assert layout.content_fit == 'cover'
+    assert layout.camera_ratio == .29
+
+
+def test_selecting_analyzed_composition_replaces_older_manual_layout(tmp_path):
+    from template_system.generation import read_reference_layout
+    store, job, report = _create_reviewable_job(tmp_path)
+    frame = EvidenceFrame(asset_id='reference_frame_001', timestamp_ms=1000)
+    composition = CompositionObservation(id='selected', kind='single_subject', catalog_kind='full_frame',
+        description='Full frame footage', evidence=[frame], confidence='high')
+    wrapper = store.get_report(job['id'])
+    wrapper['ai_report'] = report.model_copy(update={'compositions': [composition]}).model_dump(mode='json')
+    store.save_report(job['id'], wrapper)
+    store.choose_catalog_layout(job['id'], {'kind': 'camera_above_content', 'top_percent': 40})
+    apply_review_decision(store, job['id'], ReviewDecisionRequest(
+        target_type='compositions', target_id='selected', decision='accepted'))
+    assert store.choose_composition(job['id'], 'selected')['layout'] is None
+    library = LocalTemplateStorage(tmp_path / 'templates')
+    template = save_reviewed_reference_template(store, library, job['id'])
+    assert read_reference_layout(library, template.id).kind == 'full_frame'
+
+
 def test_saves_reviewed_template_with_corrections_and_portable_evidence(tmp_path):
     store, job, original_report = _create_reviewable_job(tmp_path)
     apply_review_decision(
@@ -135,6 +275,7 @@ def test_saves_reviewed_template_with_corrections_and_portable_evidence(tmp_path
         ),
     )
     template_storage = LocalTemplateStorage(tmp_path / "templates")
+    store.choose_catalog_layout(job["id"], {"kind": "camera_above_content", "top_percent": 40})
 
     document = save_reviewed_reference_template(
         store,
@@ -160,6 +301,9 @@ def test_saves_reviewed_template_with_corrections_and_portable_evidence(tmp_path
     assert report_asset.media_type == "application/json"
 
     archived = json.loads(report_path.read_text(encoding="utf-8"))
+    assert archived["review"]["layout"] == {
+        "kind": "camera_above_content", "top_percent": 40, "content_fit": "cover",
+    }
     assert archived["ai_report"] == original_report.model_dump(mode="json")
     assert archived["reviewed_report"]["text_regions"][0]["visible_text"] == "Human-corrected words"
     assert archived["review"]["items"][0]["correction"]["typography"]["font_family"] == "Montserrat"

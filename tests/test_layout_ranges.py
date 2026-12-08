@@ -43,6 +43,20 @@ class TestSidecar:
 
 
 class TestSeamCaptions:
+    def test_template_anchor_wins_over_seam_and_preset(self, tmp_path):
+        from template_system.adapters.captions import write_caption_ass
+        from template_system.models import CanvasRecipe, CaptionRecipe
+
+        out = tmp_path / "custom.ass"
+        caption = CaptionRecipe(position="top", anchor_x=0.501, anchor_y=0.296)
+        canvas = CanvasRecipe(width=1080, height=1920)
+        assert write_caption_ass(caption, canvas, _transcript([(" hi", 0, 0.5)]), out,
+                                 split_ranges=[(0, 1)])
+        ass = out.read_text(encoding="utf-8-sig")
+        assert "PlayResX: 162" in ass
+        assert "{\\an5\\pos(81.162,85.248)}" in ass
+        assert "{\\an5}" not in ass
+
     def _events(self, tmp_path, split_ranges, **kw):
         out = tmp_path / "subs.ass"
         # Leading spaces as Whisper emits them: without them the merge step

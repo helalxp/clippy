@@ -42,6 +42,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
     const [templates, setTemplates] = useState([]);
     const [templateId, setTemplateId] = useState('');
     const [templateError, setTemplateError] = useState(false);
+    const [templatesLoading, setTemplatesLoading] = useState(true);
     const [showInfo, setShowInfo] = useState(false);
     // Advanced generation controls — empty string means "let the AI decide",
     // which keeps the default pipeline behavior untouched.
@@ -71,13 +72,31 @@ export default function MediaInput({ onProcess, isProcessing }) {
 
     useEffect(() => {
         let cancelled = false;
-        const loadTemplates = () => apiJson('/api/template-library/templates')
-            .then((data) => { if (!cancelled) { setTemplates(data.templates || []); setTemplateError(false); } })
-            .catch(() => { if (!cancelled) setTemplateError(true); });
+        let latestRequest = 0;
+        const loadTemplates = async () => {
+            const request = ++latestRequest;
+            setTemplatesLoading(true);
+            setTemplateError(false);
+            try {
+                const data = await apiJson('/api/template-library/templates');
+                if (cancelled || request !== latestRequest) return;
+                setTemplates(data.templates || []);
+            } catch {
+                if (cancelled || request !== latestRequest) return;
+                setTemplates([]);
+                setTemplateError(true);
+            } finally {
+                if (!cancelled && request === latestRequest) setTemplatesLoading(false);
+            }
+        };
         loadTemplates();
         window.addEventListener('clippy:templates-changed', loadTemplates);
         return () => { cancelled = true; window.removeEventListener('clippy:templates-changed', loadTemplates); };
     }, []);
+
+    const selectedTemplate = templates.find((item) => item.id === templateId) || null;
+    const templateUnavailable = Boolean(templateId && !selectedTemplate);
+    const templateSelectionBlocked = Boolean(templateId && (templatesLoading || templateUnavailable));
 
     // Close the compatibility popover on any outside click.
     useEffect(() => {
@@ -129,7 +148,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
 
     const handleSubmit = (e) => {
         e.preventDefault();
-        if (!acknowledged) return;
+        if (!acknowledged || templateSelectionBlocked) return;
         const advanced = {
             targetClips: targetClips || null,
             clipMinSeconds: clipMinSeconds || null,
@@ -140,7 +159,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
             captionSpec,
             hookSpec,
             customWatermark,
-            template: templates.find((item) => item.id === templateId) || null,
+            template: selectedTemplate,
         };
         try {
             localStorage.setItem('os_auto_hook', autoHook ? '1' : '0');
@@ -310,11 +329,15 @@ export default function MediaInput({ onProcess, isProcessing }) {
                 <div className="mt-5 text-left">
                     <label className="eyebrow mb-2 block" htmlFor="generation-template">Template</label>
                     <select id="generation-template" className="input-field w-full" value={templateId}
+                            disabled={templatesLoading}
                             onChange={(event) => setTemplateId(event.target.value)}>
+                        {templateUnavailable && <option value={templateId} disabled>Selected template unavailable</option>}
                         <option value="">No template</option>
                         {templates.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
                     </select>
+                    {templatesLoading && <p className="text-xs text-muted mt-1" role="status">Refreshing saved templates…</p>}
                     {templateError && <p className="text-xs text-muted mt-1" role="status">Could not load saved templates.</p>}
+                    {templateUnavailable && !templatesLoading && <p className="text-xs text-muted mt-1" role="status">Choose another template or select No template to continue.</p>}
                 </div>
 
                 {/* Advanced generation controls — collapsed by default; blank = AI decides */}
@@ -455,7 +478,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
                 <button
                     type="submit"
                     data-tutorial="generate"
-                    disabled={isProcessing || !acknowledged || (mode === 'url' && !url) || (mode === 'file' && (!file || fileTooShort))}
+                    disabled={isProcessing || !acknowledged || templateSelectionBlocked || (mode === 'url' && !url) || (mode === 'file' && (!file || fileTooShort))}
                     className="w-full btn-primary mt-4"
                 >
                     {isProcessing ? (

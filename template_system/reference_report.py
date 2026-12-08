@@ -168,6 +168,7 @@ class BackgroundObservation(ReportModel):
 class CompositionObservation(ReportModel):
     id: str = Field(min_length=1, max_length=80)
     kind: Literal["single_subject", "picture_in_picture", "split_screen", "side_by_side", "stacked", "screen_recording", "collage", "other", "unknown"]
+    catalog_kind: Literal["full_frame", "camera_above_content", "camera_below_content", "picture_in_picture", "two_speakers_stacked", "two_speakers_side_by_side", "unknown"] = "unknown"
     framing: Literal["extreme_closeup", "closeup", "medium", "wide", "full_frame", "unknown"] = "unknown"
     description: str = Field(min_length=1, max_length=500)
     subject_regions: list[NormalizedBox] = Field(default_factory=list, max_length=8)

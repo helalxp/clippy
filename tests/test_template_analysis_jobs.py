@@ -32,6 +32,36 @@ def test_job_store_persists_source_metadata_and_uses_non_output_root(tmp_path):
     assert store.get(job["id"])["original_filename"] == "reference.mp4"
 
 
+def test_catalog_layout_is_reviewed_independently_of_ai_findings(tmp_path):
+    store, job = _create_job(tmp_path)
+    with pytest.raises(ValueError, match="Wait for the analysis"):
+        store.choose_catalog_layout(job["id"], {"kind": "full_frame"})
+    store.update(job["id"], status="completed")
+    chosen = {"kind": "camera_above_content", "top_percent": 40}
+    assert store.choose_catalog_layout(job["id"], chosen)["layout"] == chosen
+    assert store.get_review(job["id"])["layout"] == chosen
+    with pytest.raises(ValueError):
+        store.choose_catalog_layout(job["id"], {"kind": "camera_above_content", "top_percent": 101})
+    with pytest.raises(ValueError):
+        store.choose_catalog_layout(job["id"], {"kind": "invented"})
+    assert store.choose_catalog_layout(job["id"], None)["layout"] is None
+
+
+def test_pip_geometry_is_validated_and_round_trips_in_review(tmp_path):
+    store, job = _create_job(tmp_path)
+    store.update(job['id'], status='completed')
+    selected = {'kind': 'picture_in_picture', 'top_percent': None,
+                'pip_corner': 'top_left', 'pip_width_percent': 35}
+    assert store.choose_catalog_layout(job['id'], selected)['layout'] == selected
+    assert store.get_review(job['id'])['layout'] == selected
+    for invalid in ({**selected, 'pip_corner': 'center'}, {**selected, 'pip_width_percent': 46},
+                    {**selected, 'pip_width_percent': True}, {**selected, 'kind': 'full_frame'}):
+        with pytest.raises(ValueError):
+            store.choose_catalog_layout(job['id'], invalid)
+    # Legacy stored selections remain valid without position fields.
+    assert store.choose_catalog_layout(job['id'], {'kind': 'picture_in_picture'})['layout']['kind'] == 'picture_in_picture'
+
+
 def test_job_ids_and_evidence_ids_are_strictly_validated(tmp_path):
     store, job = _create_job(tmp_path)
 
@@ -373,11 +403,14 @@ def test_job_saves_valid_ai_findings_when_last_pass_exhausts_retries(tmp_path, m
     monkeypatch.setattr("template_system.interpretation._load_interpretation_frames", lambda *args, **kwargs: [frame])
     monkeypatch.setattr("template_system.providers.reference_video.time.sleep", lambda _: None)
     evidence = [{"asset_id": asset.id, "timestamp_ms": 1000}]
-    responses = [
-        {"summary": "A framing finding", "overview_evidence": evidence},
-        {"text_regions": [{"id": "caption", "role": "caption", "box": {"x": 0, "y": 0.7, "width": 0.8, "height": 0.1},
-                           "typography": {}, "evidence": evidence, "confidence": "high"}]},
-    ]
+    responses = [{
+        "summary": "A framing finding",
+        "overview_evidence": evidence,
+        "compositions": [{
+            "id": "stack", "kind": "stacked", "catalog_kind": "camera_above_content",
+            "description": "Camera above gameplay", "evidence": evidence, "confidence": "high",
+        }],
+    }]
     calls = []
 
     def generate_content(**kwargs):
@@ -393,9 +426,54 @@ def test_job_saves_valid_ai_findings_when_last_pass_exhausts_retries(tmp_path, m
 
     saved = store.get(job["id"])
     report = store.get_report(job["id"])
-    assert len(calls) == 5
+    assert len(calls) == 4
     assert saved["status"] == saved["ai_status"] == "partial"
-    assert "motion and timing" in saved["ai_error"]
+    assert "text and graphics" in saved["ai_error"]
+    assert report["ai_completed_passes"] == ["composition and palette"]
     assert report["ai_report"]["summary"] == "A framing finding"
-    assert report["ai_report"]["text_regions"][0]["id"] == "caption"
+    assert report["ai_report"]["compositions"][0]["id"] == "stack"
+    assert report["ai_report"]["text_regions"] == []
     assert report["deterministic"]["technical"]["duration_seconds"] == 8
+
+
+def test_deleted_job_cannot_be_recreated_by_late_report_write(tmp_path):
+    store, job = _create_job(tmp_path)
+    job_id = job["id"]
+    store.update(job_id, status="completed")
+    store.delete(job_id)
+    with pytest.raises(FileNotFoundError):
+        store.save_report(job_id, {"deterministic": {"samples": []}})
+    assert not (store.jobs_root / job_id).exists()
+
+
+def test_retry_and_delete_share_one_job_lock(tmp_path, monkeypatch):
+    store, job = _create_job(tmp_path, consent=True)
+    job_id = job["id"]
+    store.update(job_id, status="partial", ai_status="partial")
+    store.save_report(job_id, {"deterministic": {"samples": [{}]}})
+    keys = []
+    original_lock = store._lock
+
+    def record_lock(key):
+        keys.append(key)
+        return original_lock(key)
+
+    monkeypatch.setattr(store, "_lock", record_lock)
+    assert store.queue_ai_retry(job_id)["status"] == "queued"
+    with pytest.raises(ValueError, match="terminal state"):
+        store.delete(job_id)
+    assert set(keys) == {str(store.jobs_root / job_id)}
+    assert store.source_path(job_id).is_file()
+
+
+def test_cancel_at_retry_finalization_keeps_previous_ai_report(tmp_path):
+    store, job = _create_job(tmp_path, consent=True)
+    job_id = job["id"]
+    original = {"deterministic": {"samples": [{}]}, "ai_report": {"previous": True}}
+    store.update(job_id, status="partial", ai_status="partial")
+    store.save_report(job_id, original)
+    store.queue_ai_retry(job_id)
+    store.request_cancel(job_id)
+    store.finish(job_id, {**original, "ai_report": {"new": True}}, status="completed", ai_status="complete")
+    assert store.get(job_id)["status"] == "cancelled"
+    assert store.get_report(job_id)["ai_report"] == {"previous": True}

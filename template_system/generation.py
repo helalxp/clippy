@@ -18,6 +18,85 @@ from .storage import LocalTemplateStorage
 class ReferenceLayout:
     camera_on_top: bool
     camera_ratio: float | None = None
+    kind: str = 'camera_above_content'
+    pip_corner: str = 'bottom_right'
+    pip_width_percent: int = 28
+    pip_geometry_defaulted: bool = True
+    content_fit: str = 'unknown'
+
+
+_LAYOUT_NOTES = {
+    'The selected template layout is not supported yet; automatic framing was used.',
+    'Camera not confidently detected; the full source frame was used.',
+    'The camera layout was used where a camera was detected; other scenes use their source layout.',
+    'The selected camera layout was not applied because horizontal output keeps the original framing.',
+    'The selected camera layout was not applied to this source; its existing framing was retained.',
+    'Manual framing overrides the template layout where applied.',
+    'The original camera may also remain visible in the gameplay or screen panel.',
+    'Picture-in-picture placement uses a default; adjust it in template review.',
+    'Two speakers were not confidently detected; the full source frame was used.',
+    'Two speakers were not confidently detected in every scene; other scenes retain their source layout.',
+    'The two-speaker layout was not applied to this source; its existing framing was retained.',
+}
+
+
+def update_layout_note(application, layout, ranges, output_format, *, manual=False):
+    """Replace stale layout notes after generation or a source-based recut."""
+    legacy = 'The accepted multi-region or unknown composition is not converted into a layout recipe.'
+    applied = 'The selected layout was applied; other reference compositions may not be represented.'
+    warnings = [legacy if w == applied else w for w in application.get('warnings', []) if w not in _LAYOUT_NOTES]
+    application.pop('layout_adaptation', None)
+    kind = layout.kind if layout else None
+    note = None
+    if layout and manual:
+        note = 'Manual framing overrides the template layout where applied.'
+        application['layout_adaptation'] = 'manual'
+    elif kind and kind not in {'camera_above_content', 'camera_below_content', 'full_frame', 'two_speakers_stacked', 'two_speakers_side_by_side', 'picture_in_picture'}:
+        note = 'The selected template layout is not supported yet; automatic framing was used.'
+        application['layout_adaptation'] = 'unsupported'
+    elif kind in {'two_speakers_stacked', 'two_speakers_side_by_side'}:
+        names = [row.get('layout') for row in ranges or []]
+        split_count = names.count('split' if kind == 'two_speakers_stacked' else 'side_by_side')
+        application['layout_adaptation'] = 'two_speakers' if split_count else 'source_layout'
+        if split_count and split_count < len(names):
+            note = 'Two speakers were not confidently detected in every scene; other scenes retain their source layout.'
+        elif not split_count and names and all(name == 'wide' for name in names):
+            note = 'Two speakers were not confidently detected; the full source frame was used.'
+        elif not split_count:
+            note = 'The two-speaker layout was not applied to this source; its existing framing was retained.'
+    elif kind in {'camera_above_content', 'camera_below_content', 'picture_in_picture'}:
+        if kind == 'picture_in_picture' and layout.pip_geometry_defaulted:
+            warnings.append('Picture-in-picture placement uses a default; adjust it in template review.')
+        names = [row.get('layout') for row in ranges or []]
+        inset_count = names.count('picture_in_picture' if kind == 'picture_in_picture' else 'inset')
+        if output_format == 'horizontal':
+            note = 'The selected camera layout was not applied because horizontal output keeps the original framing.'
+            application['layout_adaptation'] = 'source_layout'
+        elif inset_count:
+            application['layout_adaptation'] = 'camera_and_screen'
+            if kind == 'picture_in_picture' or layout.content_fit != 'cover':
+                warnings.append('The original camera may also remain visible in the gameplay or screen panel.')
+            if kind != 'picture_in_picture':
+                fallback = ('Gameplay is cropped to fill the panel; edge HUD may be cropped.'
+                            if layout.content_fit == 'cover' else
+                            'The full source is retained to protect gameplay and HUD; the original camera may remain visible and unused space may be blurred.')
+                if fallback not in warnings:
+                    warnings.append(fallback)
+            if inset_count < len(names):
+                note = 'The camera layout was used where a camera was detected; other scenes use their source layout.'
+        elif names and all(name == 'wide' for name in names):
+            note = 'Camera not confidently detected; the full source frame was used.'
+            application['layout_adaptation'] = 'source_layout'
+        else:
+            note = 'The selected camera layout was not applied to this source; its existing framing was retained.'
+            application['layout_adaptation'] = 'source_layout'
+    if note:
+        warnings.append(note)
+    if application.get('layout_adaptation') in {'camera_and_screen', 'two_speakers'}:
+        if legacy in warnings:
+            warnings = [item for item in warnings if item != legacy]
+            warnings.append(applied)
+    application['warnings'] = warnings
 
 
 def persist_generated_clip(metadata_path, clip_index: int, clip: dict, lock):
@@ -109,6 +188,33 @@ def apply_saved_hook_style(storage: LocalTemplateStorage, template: TemplateDocu
         'The accepted hook style was recovered from the saved reference; its words come from the generated clip.',)
 
 
+def _saved_content_fit(storage, template, archive, selected):
+    if selected.get('kind') not in ('camera_above_content', 'camera_below_content'):
+        return 'unknown'
+    for value in (selected.get('content_fit'), archive.get('content_fit')):
+        if value in ('cover', 'contain'):
+            return value
+
+    # Recover the presentation of older references without modifying the library.
+    from PIL import Image
+    from .layout_measurement import infer_panel_fit
+    images = []
+    for asset in sorted(template.assets, key=lambda asset: asset.id):
+        if not re.fullmatch(r'reference_frame_[0-9]{3}', asset.id):
+            continue
+        try:
+            _, path = storage.get_asset(template.id, asset.id)
+            with Image.open(path) as image:
+                images.append(image.convert('RGB'))
+        except (OSError, LookupError):
+            continue
+        if len(images) == 12:
+            break
+    fit = infer_panel_fit(images, selected.get('top_percent'),
+                          selected['kind'] == 'camera_above_content')
+    return 'contain' if fit == 'contain' else 'cover'
+
+
 def read_reference_layout(storage: LocalTemplateStorage, template_id: str) -> ReferenceLayout | None:
     """Read an explicitly accepted stacked camera/screen layout from the archive."""
     template = storage.get(template_id)
@@ -116,13 +222,46 @@ def read_reference_layout(storage: LocalTemplateStorage, template_id: str) -> Re
         return None
     _, path = storage.get_asset(template_id, "reference_report")
     archive = json.loads(path.read_text(encoding="utf-8"))
+    from .layout_catalog import suggested_layout
+    selected = suggested_layout(archive.get("reviewed_report", {}), archive.get("review", {}))
+    if isinstance(selected, dict):
+        kind = selected.get("kind")
+        if kind in {"camera_above_content", "camera_below_content", "full_frame",
+                    "picture_in_picture", "two_speakers_stacked", "two_speakers_side_by_side", "custom"}:
+            top = selected.get("top_percent")
+            ratio = None
+            if kind in {"camera_above_content", "camera_below_content"} and type(top) is int and 5 <= top <= 95:
+                ratio = (top if kind == "camera_above_content" else 100 - top) / 100
+            corner = selected.get('pip_corner')
+            width = selected.get('pip_width_percent')
+            defaulted = corner is None or width is None
+            if corner not in {'top_left', 'top_right', 'bottom_left', 'bottom_right'}:
+                corner = 'bottom_right'
+                defaulted = True
+            if type(width) is not int or not 20 <= width <= 45:
+                width = 28
+                defaulted = True
+            return ReferenceLayout(camera_on_top=kind == "camera_above_content", camera_ratio=ratio,
+                                   kind=kind, pip_corner=corner, pip_width_percent=width,
+                                   pip_geometry_defaulted=defaulted,
+                                   content_fit=_saved_content_fit(storage, template, archive, selected))
     accepted = {item.get("target_id") for item in archive.get("review", {}).get("items", [])
                 if item.get("target_type") == "compositions" and item.get("decision") == "accepted"}
+    compositions = [item for item in archive.get("reviewed_report", {}).get("compositions", [])
+                    if item.get("id") in accepted]
+    preferred = archive.get("review", {}).get("preferred_composition_id")
+    if preferred is not None:
+        compositions = [item for item in compositions if item.get("id") == preferred]
+    # Older archives lacked a confidence field. Do not let the compatibility
+    # parser override a modern uncertain or ambiguous catalog assessment.
+    if len(compositions) != 1 or compositions[0].get("confidence") is not None:
+        return None
     camera = r"(?:camera|webcam|facecam|streamer|presenter|speaker)"
     screen = r"(?:gameplay|game|screen|content|footage)"
-    for composition in archive.get("reviewed_report", {}).get("compositions", []):
+    for composition in compositions:
         if composition.get("id") not in accepted or composition.get("kind") not in {"stacked", "split_screen"}:
             continue
+        regions = composition.get("subject_regions") or []
         description = str(composition.get("description", "")).lower()
         above = bool(re.search(rf"{camera}[^,.;]{{0,45}}(?:above|over|on top of)\s+(?:the\s+)?{screen}", description)
                      or re.search(rf"{camera}[^,.;]{{0,25}}(?:on|at|in)\s+(?:the\s+)?(?:top|upper)\b", description)
@@ -134,7 +273,6 @@ def read_reference_layout(storage: LocalTemplateStorage, template_id: str) -> Re
                      or re.search(rf"{screen}[^,.;]{{0,45}}(?:above|over|on top of)\s+(?:the\s+)?{camera}", description))
         if above == below:
             continue
-        regions = composition.get("subject_regions") or []
         ratio = None
         if len(regions) >= 2:
             try:
@@ -144,7 +282,12 @@ def read_reference_layout(storage: LocalTemplateStorage, template_id: str) -> Re
                     ratio = height
             except (KeyError, TypeError, ValueError):
                 pass
-        return ReferenceLayout(camera_on_top=above, camera_ratio=ratio)
+        kind = 'camera_above_content' if above else 'camera_below_content'
+        selected = {'kind': kind, 'top_percent': None}
+        if ratio is not None:
+            selected['top_percent'] = round((ratio if above else 1 - ratio) * 100)
+        return ReferenceLayout(camera_on_top=above, camera_ratio=ratio, kind=kind,
+                               content_fit=_saved_content_fit(storage, template, archive, selected))
     return None
 
 
@@ -168,23 +311,6 @@ class ClipTemplatePlan:
     recipe: TemplateRecipe
     transcript: dict[str, Any]
     warnings: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class GeneratedTemplateResult:
-    application: Any
-    warnings: tuple[str, ...]
-
-    @property
-    def render(self):
-        return self.application.render
-
-    @property
-    def resolved_recipe(self):
-        return self.application.resolved_recipe
-
-    def to_dict(self):
-        return {**self.application.to_dict(), "warnings": list(self.warnings)}
 
 
 def prepare_clip_template(template: TemplateDocument, transcript: dict, start: float,
@@ -220,15 +346,6 @@ def prepare_clip_template(template: TemplateDocument, transcript: dict, start: f
         if not words:
             overrides["captions"] = {"enabled": False}
             warnings.append("Template captions omitted because this clip has no timed speech.")
-        elif (template.recipe.captions.position == "custom"
-              or template.recipe.captions.anchor_x != 0.5
-              or template.recipe.captions.anchor_y != 0.82):
-            y = template.recipe.captions.anchor_y
-            overrides["captions"] = {
-                "position": "top" if y < 1 / 3 else "middle" if y < 2 / 3 else "bottom",
-                "anchor_x": 0.5, "anchor_y": 0.82,
-            }
-            warnings.append("Caption position approximated to the nearest supported position.")
     if template.recipe.hook.enabled:
         text = (hook_text or "").strip()[:240]
         if text:
@@ -241,37 +358,6 @@ def prepare_clip_template(template: TemplateDocument, transcript: dict, start: f
             warnings.append("Template hook omitted because this clip has no generated hook text.")
     resolved = resolve_recipe(template=template.recipe, clip_overrides=overrides)
     return ClipTemplatePlan(resolved.recipe, clip_transcript, tuple(warnings))
-
-
-def render_generated_template(storage: LocalTemplateStorage, template_id: str,
-                              source_path, output_path, transcript: dict,
-                              start: float, end: float, hook_text: str, *, framed=False):
-    """Render a template using this clip's transcript and generated hook."""
-    from .service import TemplateApplicationService
-
-    template = storage.get(template_id)
-    template, hook_warnings = apply_saved_hook_style(storage, template)
-    template, estimated_font_warnings = apply_saved_font_estimates(storage, template)
-    plan = prepare_clip_template(template, transcript or {}, start, end, hook_text)
-    overrides = plan.recipe.model_dump(mode="python")
-    warnings = list(plan.warnings) + list(hook_warnings) + list(estimated_font_warnings)
-    if framed:
-        from .analysis import probe_media
-        probe = probe_media(source_path)
-        overrides["canvas"].update(width=probe.width, height=probe.height)
-        overrides["framing"] = {"mode": "cover", "anchor_x": 0.5, "anchor_y": 0.5,
-                                "subject_tracking": False}
-        if plan.recipe.background.mode != "original":
-            warnings.append("The source-aware layout determined the background; the template background was not applied.")
-            overrides["background"] = {"mode": "original", "color": None, "blur_radius_ratio": 0.035}
-    result = TemplateApplicationService(storage).apply(
-        template_id, source_path, output_path,
-        clip_overrides=overrides,
-        caption_transcript=plan.transcript,
-        allow_approximate=True,
-    )
-    warnings.extend(item.explanation for item in result.render.compatibility.approximate)
-    return GeneratedTemplateResult(result, tuple(dict.fromkeys(warnings)))
 
 
 @dataclass(frozen=True)
@@ -305,7 +391,7 @@ def caption_style_for_editor(caption: dict[str, Any], canvas: dict[str, Any] | N
     if canvas is not None:
         margin_v = (round(canvas['safe_top'] * 288) if caption['position'] == 'top'
                     else round(canvas['safe_bottom'] * 288) if caption['position'] == 'bottom' else 0)
-    return {
+    style = {
         "style": "karaoke", "position": caption["position"], "font_size": font_size,
         "font_name": caption["font_family"], "font_color": caption["font_color"],
         "border_color": caption["outline_color"], "border_width": round(caption["outline_ratio"] * 288),
@@ -316,6 +402,11 @@ def caption_style_for_editor(caption: dict[str, Any], canvas: dict[str, Any] | N
         "shadow": round(caption["shadow_ratio"] * 288), "max_chars": max_chars, "max_duration": 1.4,
         "margin_v": margin_v,
     }
+    x, y = caption.get("anchor_x", 0.5), caption.get("anchor_y", 0.82)
+    if canvas and (caption["position"] == "custom" or x != 0.5 or y != 0.82):
+        style["anchor"] = [x, y]
+        style["canvas_aspect"] = canvas["width"] / canvas["height"]
+    return style
 
 
 def render_generated_layers(storage: LocalTemplateStorage, template_id: str, source_path,
@@ -344,6 +435,10 @@ def render_generated_layers(storage: LocalTemplateStorage, template_id: str, sou
     recipe["framing"] = {"mode": "cover", "anchor_x": 0.5, "anchor_y": 0.5,
                          "subject_tracking": False}
     warnings = list(plan.warnings)
+    for group, label in (("captions", "Caption"), ("hook", "Hook")):
+        style = recipe[group]
+        if style["enabled"] and (style.get("font_asset_id") or "").startswith("google_font_"):
+            warnings.append(f"{label} font '{style['font_family']}' was downloaded; its appearance may differ from the reference.")
     if hook_warnings:
         warnings = [item for item in warnings if not ('hook finding' in item.lower() and 'not enabled' in item.lower())]
         warnings.extend(hook_warnings)
@@ -412,12 +507,15 @@ def render_generated_layers(storage: LocalTemplateStorage, template_id: str, sou
             created.append(hook_path)
             base = hook_path
         if render_captions and recipe["captions"]["enabled"]:
+            import layout_ranges
             suffix = hook_path.name if hook_path else source.name
             caption_path = source.with_name(f"subtitled_{stamp}_{suffix}")
             caption_recipe = {**text_base, "hook": {**recipe["hook"], "enabled": False}}
             caption_recipe = supported_stage(caption_recipe)
             stage_results.append(service.apply(template_id, base, caption_path,
-                clip_overrides=caption_recipe, caption_transcript=plan.transcript, allow_approximate=True))
+                clip_overrides=caption_recipe, caption_transcript=plan.transcript,
+                caption_split_ranges=layout_ranges.split_ranges(layout_ranges.read(str(source))),
+                allow_approximate=True))
             recipe["canvas"] = caption_recipe["canvas"]
             created.append(caption_path)
             base = caption_path

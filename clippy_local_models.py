@@ -305,6 +305,11 @@ def inspect_whisper_model() -> dict[str, Any]:
     }
 
 
+def whisper_hardware_acceleration() -> bool:
+    value = _read_settings().get("whisper", {})
+    return isinstance(value, dict) and value.get("hardware_acceleration") is True
+
+
 def get_whisper_selection() -> dict[str, Any]:
     return inspect_whisper_model()
 

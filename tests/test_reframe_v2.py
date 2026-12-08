@@ -25,7 +25,7 @@ def test_reference_camera_layout_adapts_only_scenes_with_a_detected_inset(monkey
 
 def test_reference_camera_layout_keeps_gameplay_only_scenes(monkeypatch):
     import reframe_v2
-    monkeypatch.setattr(reframe_v2.camera_inset, "detect", lambda path: None)
+    monkeypatch.setattr(reframe_v2.camera_inset, "detect", lambda path, **kwargs: None)
     strategies = ["GENERAL"]
     assert reframe_v2.reference_inset_scenes("clip.mp4", [(0, 50)], strategies) == {}
     assert strategies == ["GENERAL"]
@@ -38,6 +38,50 @@ def test_game_character_is_not_promoted_to_a_webcam(monkeypatch):
     strategies = ["GENERAL"]
     assert reframe_v2.reference_inset_scenes("clip.mp4", [(0, 50)], strategies) == {}
     assert strategies == ["GENERAL"]
+
+
+def test_reference_camera_diagnostics_distinguish_decisions(monkeypatch):
+    import reframe_v2
+    box = (1500, 800, 300, 200)
+    for candidate, confirmation, expected in [(None, None, 'scene_search'),
+                                               (box, False, 'candidate_rejected'),
+                                               (box, None, 'verification_uncertain')]:
+        monkeypatch.setattr(reframe_v2.camera_inset, 'detect', lambda path, **kwargs: candidate)
+        monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *args: confirmation)
+        diagnostics = {}
+        reframe_v2.reference_inset_scenes('clip.mp4', [(0, 50)], ['WIDE'], diagnostics)
+        assert diagnostics['outcome'] == expected
+
+    monkeypatch.setattr(reframe_v2.camera_inset, 'detect', lambda path: box)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *args: True)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'present_in_scene', lambda path, box, start, end: start == 0)
+    diagnostics = {}
+    reframe_v2.reference_inset_scenes('clip.mp4', [(0, 50), (50, 100)], ['WIDE', 'WIDE'], diagnostics)
+    assert [scene['outcome'] for scene in diagnostics['scenes']] == ['present', 'not_observed']
+
+
+def test_scene_candidate_fallback_requires_confirmation(monkeypatch):
+    import reframe_v2
+    box = (0, 0, 432, 320)
+    def detect(_path, **bounds):
+        return box if bounds.get('start_frame') == 0 else None
+    monkeypatch.setattr(reframe_v2.camera_inset, 'detect', detect)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'present_in_scene', lambda *_: True)
+    monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *a, **kw: None)
+    strategies, diagnostics = ['WIDE', 'WIDE'], {}
+    assert reframe_v2.reference_inset_scenes('clip.mp4', [(0, 80), (80, 130)], strategies, diagnostics) == {}
+    assert diagnostics['scenes'][0]['outcome'] == 'verification_uncertain'
+    monkeypatch.setattr(reframe_v2.camera_inset, 'confirm_webcam', lambda *a, **kw: True)
+    assert reframe_v2.reference_inset_scenes('clip.mp4', [(0, 80), (80, 130)], strategies) == {0: box}
+    assert strategies == ['INSET', 'WIDE']
+
+
+def test_camera_diagnostics_round_trip_without_changing_ranges(tmp_path):
+    import layout_ranges
+    path = str(tmp_path / 'clip.mp4')
+    layout_ranges.write(path, [(0, 2, 'WIDE')], diagnostics={'outcome': 'verification_uncertain'})
+    assert layout_ranges.read(path) == [{'start': 0.0, 'end': 2.0, 'layout': 'wide'}]
+    assert layout_ranges.read_camera_diagnostics(path) == {'outcome': 'verification_uncertain'}
 
 
 def test_reference_solid_background_is_used_for_general_layout():

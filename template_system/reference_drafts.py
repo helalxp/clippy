@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import time
 import uuid
 from typing import Any
 
@@ -91,7 +92,7 @@ def _human_font(review_item) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def _make_claim_candidates(report: ReferenceStyleReport, review: ReviewDocument):
+def _make_claim_candidates(report: ReferenceStyleReport, review: ReviewDocument, local_fonts=None):
     """Translate only accepted, supported observations into recipe-property candidates."""
     by_key = _review_map(review)
     candidates: dict[str, list[dict[str, Any]]] = {}
@@ -114,40 +115,6 @@ def _make_claim_candidates(report: ReferenceStyleReport, review: ReviewDocument)
             "reviewed_at": review_item.reviewed_at,
             "review_note": review_item.note,
         })
-
-    # Color roles have direct meaning in the canonical caption/hook/background recipe.
-    for index, item in enumerate(report.color_palette):
-        selected = _accepted_finding(by_key, "color_palette", index, item)
-        if not selected:
-            continue
-        _target_id, review_item = selected
-        path = {
-            "caption": "captions.font_color",
-            "hook": "hook.color",
-            "background": "background.color",
-        }.get(item.role)
-        if path:
-            add(path, item.hex_color, item, review_item, f"Accepted {item.role} color from the reference palette")
-
-    for index, item in enumerate(report.backgrounds):
-        selected = _accepted_finding(by_key, "backgrounds", index, item)
-        if not selected:
-            continue
-        _target_id, review_item = selected
-        rationale = item.description
-        color = item.colors[0] if item.colors else None
-        if item.kind == "original_footage":
-            add("background.mode", "original", item, review_item, rationale)
-        elif item.kind == "blurred_duplicate":
-            add("background.mode", "blur", item, review_item, rationale)
-        elif item.kind == "solid_color":
-            if color and re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
-                add("background.mode", "solid", item, review_item, rationale)
-                add("background.color", color, item, review_item, rationale)
-            else:
-                candidates.setdefault("_limitations", []).append({
-                    "value": "An accepted solid-color background had no confirmed color; background mode was not added to the recipe."
-                })
 
     for index, item in enumerate(report.compositions):
         selected = _accepted_finding(by_key, "compositions", index, item)
@@ -222,14 +189,21 @@ def _make_claim_candidates(report: ReferenceStyleReport, review: ReviewDocument)
             add("captions.outline_color", typography.outline_color, item, review_item, "Accepted caption outline color")
 
         confirmed_font = _human_font(review_item)
+        locally_supported = (local_fonts or {}).get(item.id)
+        if locally_supported and locally_supported.strip().casefold() == "unknown":
+            locally_supported = None
         if confirmed_font:
             add(f"{group}.font_family", confirmed_font, item, review_item, "Font family explicitly confirmed by the user")
-        elif typography.font_candidates:
-            candidate = max(typography.font_candidates, key=lambda font: _CONFIDENCE_RANK.get(font.confidence, 0))
-            add(f"{group}.font_family", candidate.family, item, review_item,
+        elif locally_supported or typography.font_candidates:
+            family = locally_supported or max(
+                typography.font_candidates,
+                key=lambda font: _CONFIDENCE_RANK.get(font.confidence, 0),
+            ).family
+            add(f"{group}.font_family", family, item, review_item,
+                "Best supported font estimate" if locally_supported else
                 "Best estimated font candidate from the accepted visual finding", estimated=True)
             candidates.setdefault("_limitations", []).append({
-                "value": f"Finding {item.id} uses estimated font '{candidate.family}'; the exact reference font is not confirmed."
+                "value": f"Finding {item.id} uses estimated font '{family}'; the exact reference font is not confirmed."
             })
 
         if item.box:
@@ -253,8 +227,26 @@ def _make_claim_candidates(report: ReferenceStyleReport, review: ReviewDocument)
     return candidates
 
 
-def _compile_interpretation(report: ReferenceStyleReport, review: ReviewDocument) -> tuple[TemplateInterpretation, list[str]]:
-    candidates = _make_claim_candidates(report, review)
+def _compile_interpretation(report: ReferenceStyleReport, review: ReviewDocument, local_fonts=None) -> tuple[TemplateInterpretation, list[str]]:
+    # Use a repeatedly supported visual font estimate instead of unrelated
+    # per-word local guesses when the same caption style is observed throughout.
+    agreed = {}
+    for field in report.text_regions:
+        if field.role != "caption":
+            continue
+        fonts = [f for f in field.typography.font_candidates if f.confidence == "high"]
+        if fonts:
+            agreed.setdefault(fonts[0].family, set()).update(
+                (row.asset_id, row.timestamp_ms) for row in field.evidence)
+    strong = [family for family, evidence in agreed.items() if len(evidence) >= 3]
+    if len(strong) == 1:
+        family = strong[0]
+        local_fonts = {
+            **(local_fonts or {}),
+            **{field.id: family for field in report.text_regions if field.role == "caption"
+               and any(f.family == family and f.confidence == "high" for f in field.typography.font_candidates)},
+        }
+    candidates = _make_claim_candidates(report, review, local_fonts)
     limitations = [
         "The draft recipe includes only supported, accepted findings. "
         "Other reference details remain in the saved report and may not be represented in the recipe."
@@ -277,8 +269,18 @@ def _compile_interpretation(report: ReferenceStyleReport, review: ReviewDocument
     claims: list[InterpretationClaim] = []
 
     for path, values in candidates.items():
+        consensus = None
+        if path in {"captions.anchor_x", "captions.anchor_y"}:
+            explicit = [item for item in values if item["status"] == "corrected"]
+            values = explicit or values
+            measured = sorted(item["value"] for item in values)
+            # Text boxes jitter by a pixel or two while words change. Merge
+            # close observations only; never average across distinct layouts.
+            if not explicit and measured[-1] - measured[0] <= 0.02:
+                mid = len(measured) // 2
+                consensus = round((measured[(len(measured) - 1) // 2] + measured[mid]) / 2, 4)
         distinct = {json.dumps(item["value"], sort_keys=True) for item in values}
-        if len(distinct) != 1:
+        if len(distinct) != 1 and consensus is None:
             limitations.append(
                 f"Accepted findings disagree about {path}; the value was left out of the draft recipe."
             )
@@ -306,7 +308,7 @@ def _compile_interpretation(report: ReferenceStyleReport, review: ReviewDocument
         rationale = "; ".join(dict.fromkeys(item["rationale"] for item in values))[:500]
         claims.append(InterpretationClaim(
             property_path=path,
-            value=best["value"],
+            value=best["value"] if consensus is None else consensus,
             confidence=best["confidence"],
             source="human_correction" if corrected else (
                 "inference" if best["source"] == "inference" else "visual_observation"
@@ -511,11 +513,26 @@ def _save_reviewed_reference_template_locked(
     if job.get("status") not in {"completed", "partial"}:
         raise ReferenceDraftError("analysis must reach a terminal state before it can be saved as a template")
     wrapper = store.get_report(job_id)
-    if not wrapper or wrapper.get("ai_status") != "complete" or wrapper.get("ai_report") is None:
-        raise ReferenceDraftError("a completed Gemini visual report is required before saving a reviewed template")
+    if not wrapper:
+        raise ReferenceDraftError("analysis results are required before saving a template")
+    from .layout_measurement import report_with_boundary
+    wrapper = report_with_boundary(store, job_id, wrapper)
+    try:
+        review = ReviewDocument.model_validate(store.get_review(job_id))
+    except Exception as exc:
+        raise ReferenceDraftError(f"analysis review document is invalid: {exc}") from exc
+    # A partial report can contain validated, evidence-backed findings. Only
+    # fall back to a manual-only template when there is no report at all.
+    manual_only = wrapper.get("ai_report") is None
+    if manual_only and review.layout is None:
+        raise ReferenceDraftError("select a manual layout when AI analysis is unavailable")
+    if manual_only:
+        # Old finding decisions cannot be verified without their source report.
+        review = review.model_copy(update={"items": [], "preferred_composition_id": None})
 
     try:
-        source_report = ReferenceStyleReport.model_validate(wrapper["ai_report"])
+        source_report = (ReferenceStyleReport(limitations=["AI visual analysis was unavailable; only the manually selected layout is included."])
+                         if manual_only else ReferenceStyleReport.model_validate(wrapper["ai_report"]))
     except Exception as exc:
         raise ReferenceDraftError(f"saved visual report is invalid: {exc}") from exc
 
@@ -527,12 +544,11 @@ def _save_reviewed_reference_template_locked(
     ]
     try:
         validate_report_evidence(source_report, supplied_frames)
-        review = ReviewDocument.model_validate(store.get_review(job_id))
     except Exception as exc:
         raise ReferenceDraftError(f"analysis evidence or review document is invalid: {exc}") from exc
 
     accepted = [item for item in review.items if item.decision == "accepted"]
-    if not accepted:
+    if not accepted and review.layout is None:
         raise ReferenceDraftError("accept at least one report finding before saving a template draft")
 
     reviewed_report = source_report
@@ -550,7 +566,7 @@ def _save_reviewed_reference_template_locked(
         raise ReferenceDraftError(f"reviewed corrections invalidate evidence: {exc}") from exc
 
     analysis_result, image_payloads = _restore_analysis_result(wrapper, store, job_id)
-    interpretation, conversion_limitations = _compile_interpretation(reviewed_report, review)
+    interpretation, conversion_limitations = _compile_interpretation(reviewed_report, review, wrapper.get('local_font_matches'))
     draft = build_template_draft(
         analysis_result,
         interpretation,
@@ -562,13 +578,38 @@ def _save_reviewed_reference_template_locked(
         tags=tags or [],
     )
 
+    from .layout_catalog import suggested_layout
+    archived_review = review.model_dump(mode="json")
+    archived_review["layout"] = suggested_layout(
+        reviewed_report.model_dump(mode="json"), archived_review, deterministic.get("horizontal_boundary"),
+        include_unreviewed=True,
+    )
+    selected_layout = archived_review['layout'] or {}
+    content_fit = selected_layout.get('content_fit') or 'unknown'
+    is_stack = selected_layout.get('kind') in {'camera_above_content', 'camera_below_content'}
+    if is_stack and content_fit == 'unknown':
+        from io import BytesIO
+        from PIL import Image
+        from .layout_measurement import infer_panel_fit
+        images = []
+        stable = set((deterministic.get("horizontal_boundary") or {}).get("supporting_asset_ids", ()))
+        payloads = [payload for asset_id, payload in image_payloads.items() if asset_id in stable]
+        for payload in (payloads or list(image_payloads.values()))[:12]:
+            with Image.open(BytesIO(payload)) as image:
+                images.append(image.convert('RGB'))
+        content_fit = infer_panel_fit(images, selected_layout.get('top_percent'),
+                                      selected_layout['kind'] == 'camera_above_content')
+    if is_stack:
+        content_fit = 'contain' if content_fit == 'contain' else 'cover'
+        selected_layout['content_fit'] = content_fit
     archive = {
         "schema": "clippy.reference-template-review",
         "schema_version": 1,
         "source_analysis_job": job_id,
         "ai_report": source_report.model_dump(mode="json"),
         "reviewed_report": reviewed_report.model_dump(mode="json"),
-        "review": review.model_dump(mode="json"),
+        "review": archived_review,
+        "content_fit": content_fit,
     }
     archive_bytes = json.dumps(
         archive, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -588,12 +629,40 @@ def _save_reviewed_reference_template_locked(
         *document_data.get("assets", []),
         report_asset.model_dump(mode="json"),
     ]
-    document = TemplateDocument.model_validate(document_data)
-
     asset_payloads = {
         **image_payloads,
         "reference_report": archive_bytes,
     }
+    # A downloaded font becomes part of the template snapshot, so rendering
+    # and later edits do not depend on a system-wide font installation.
+    from .adapters.google_fonts import download_font_bounded
+    from .adapters.font_lookup import windows_font
+    downloaded = {}
+    font_deadline = time.monotonic() + 10
+    for group in ("captions", "hook"):
+        style = document_data["recipe"][group]
+        family = style["font_family"]
+        if not style["enabled"] or style.get("font_asset_id") or family.casefold() == "arial":
+            continue
+        installed, fallback = windows_font(family)
+        if installed and not fallback:
+            continue
+        if family not in downloaded:
+            remaining = max(0, font_deadline - time.monotonic())
+            downloaded[family] = download_font_bounded(family, timeout=remaining) if remaining else None
+        result = downloaded[family]
+        if not result:
+            continue
+        payload, media_type, extension = result
+        asset_id = "google_font_" + hashlib.sha256(payload).hexdigest()[:16]
+        if asset_id not in asset_payloads:
+            asset = TemplateAsset(id=asset_id, path=f"assets/{asset_id}.{extension}",
+                                  media_type=media_type, size_bytes=len(payload),
+                                  sha256=hashlib.sha256(payload).hexdigest())
+            document_data["assets"].append(asset.model_dump(mode="json"))
+            asset_payloads[asset_id] = payload
+        style["font_asset_id"] = asset_id
+    document = TemplateDocument.model_validate(document_data)
     try:
         return template_storage.create(document, asset_payloads=asset_payloads)
     except Exception:

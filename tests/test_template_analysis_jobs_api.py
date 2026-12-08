@@ -448,62 +448,38 @@ def test_analysis_scheduler_registers_task_with_desktop_maintenance_tracker(monk
 
     asyncio.run(exercise())
 
-def test_template_compatibility_endpoint_reports_every_renderer_without_applying(
-    tmp_path, monkeypatch
-):
-    from template_system.models import TemplateDocument, TemplateRecipe
-
+def test_delete_saved_template_uses_observed_revision(tmp_path, monkeypatch):
     _configure(monkeypatch, tmp_path)
-    document = TemplateDocument(
-        id="tpl_0123456789",
-        name="Compatibility fixture",
-        recipe=TemplateRecipe.model_validate({
-            "captions": {"enabled": True},
-            "transitions": [{"kind": "fade", "at_seconds": 1.0}],
-        }),
-    )
+    calls = []
 
     class FakeTemplateStorage:
-        def get(self, template_id):
-            assert template_id == document.id
-            return document
+        def delete(self, template_id, *, expected_revision):
+            calls.append((template_id, expected_revision))
 
-    monkeypatch.setattr(
-        app_module, "_template_system_storage", lambda: FakeTemplateStorage()
-    )
+    monkeypatch.setattr(app_module, "_template_system_storage", FakeTemplateStorage)
+    result = asyncio.run(app_module.delete_template_system_document("tpl_0123456789", revision=2))
 
-    response = asyncio.run(
-        app_module.get_template_system_compatibility(document.id)
-    )
-
-    assert response["template_id"] == document.id
-    assert response["revision"] == document.revision
-    assert set(response["reports"]) == {
-        "python_ffmpeg", "remotion_preview", "remotion_render"
-    }
-    assert response["reports"]["python_ffmpeg"]["unsupported"][0]["feature"] == "transitions"
-    assert response["reports"]["remotion_preview"]["approximate"][0]["feature"] == "captions"
-    assert response["reports"]["remotion_render"]["unsupported"][0]["feature"] == "transitions"
+    assert result == {"deleted": True}
+    assert calls == [("tpl_0123456789", 2)]
 
 
-def test_template_compatibility_endpoint_returns_not_found_for_missing_template(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("error_name,status_code", [
+    ("TemplateNotFound", 404),
+    ("TemplateRevisionConflict", 409),
+    ("TemplateIntegrityError", 409),
+])
+def test_delete_saved_template_rejects_unsafe_or_stale_requests(
+    tmp_path, monkeypatch, error_name, status_code
 ):
-    from template_system.storage import TemplateNotFound
+    from template_system import storage
 
     _configure(monkeypatch, tmp_path)
 
-    class MissingTemplateStorage:
-        def get(self, _template_id):
-            raise TemplateNotFound("tpl_0123456789")
+    class FakeTemplateStorage:
+        def delete(self, template_id, *, expected_revision):
+            raise getattr(storage, error_name)(template_id)
 
-    monkeypatch.setattr(
-        app_module, "_template_system_storage", lambda: MissingTemplateStorage()
-    )
-
-    with pytest.raises(HTTPException) as missing:
-        asyncio.run(
-            app_module.get_template_system_compatibility("tpl_0123456789")
-        )
-
-    assert missing.value.status_code == 404
+    monkeypatch.setattr(app_module, "_template_system_storage", FakeTemplateStorage)
+    with pytest.raises(HTTPException) as rejected:
+        asyncio.run(app_module.delete_template_system_document("tpl_0123456789", revision=2))
+    assert rejected.value.status_code == status_code

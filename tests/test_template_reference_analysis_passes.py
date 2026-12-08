@@ -215,3 +215,39 @@ def test_pixel_box_retries_only_the_invalid_pass(reference, corrected):
         assert len(prompts) == 3
     assert "Analyze only text and graphics" in prompts[1] and "Analyze only text and graphics" in prompts[2]
     assert "do not use pixel coordinates" in prompts[2]
+
+
+@pytest.mark.parametrize("second", ["bad", "omitted", "fixed"])
+def test_mixed_invalid_boxes_keep_valid_findings_and_partial_truth(reference, second, monkeypatch):
+    # Stub the transport SDK as well as the provider: these tests need no SDK
+    # installation or network access.
+    import sys
+    from types import ModuleType
+    fake = ModuleType('google.genai')
+    fake.errors = SimpleNamespace(ServerError=type('ServerError', (Exception,), {}), ClientError=type('ClientError', (Exception,), {}))
+    fake.types = SimpleNamespace(
+        GenerateContentConfig=lambda **kwargs: SimpleNamespace(**kwargs),
+        Part=SimpleNamespace(from_text=lambda text: SimpleNamespace(text=text),
+                             from_bytes=lambda **kwargs: SimpleNamespace(**kwargs)),
+    )
+    monkeypatch.setitem(sys.modules, 'google.genai', fake)
+    monkeypatch.setattr('template_system.providers.reference_video._gemini_report_schema',
+                        lambda fields: SimpleNamespace(model_dump=lambda **kwargs: {'properties': {}}))
+    evidence = [{"asset_id": "reference_frame_001"}]
+    base = {"role": "caption", "typography": {}, "confidence": "high", "evidence": evidence}
+    good = {**base, "id": "good", "box": {"x": .1, "y": .2, "width": .5, "height": .1}}
+    bad = {**base, "id": "bad", "box": {"x": .1, "y": 200, "width": .5, "height": .1}}
+    fixed = {**bad, "box": {**bad["box"], "y": .3}}
+    correction = {"text_regions": ([bad] if second == "bad" else [fixed] if second == "fixed" else [])}
+    answers = iter([{}, {"text_regions": [good, bad]}, correction, {}])
+    client = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **_: SimpleNamespace(
+        parsed=None, text=json.dumps(next(answers)))))
+    analyzer = GeminiReferenceAnalyzer(client=client, consent_confirmed=True)
+    if second == "fixed":
+        report = analyzer.analyze(reference, "unused")
+        assert {item.id for item in report.text_regions} == {"good", "bad"}
+    else:
+        with pytest.raises(GeminiReferenceAnalysisError) as problem:
+            analyzer.analyze(reference, "unused")
+        assert [item.id for item in problem.value.partial_report.text_regions] == ["good"]
+        assert "text and graphics" not in problem.value.completed_passes

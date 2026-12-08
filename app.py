@@ -34,12 +34,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 from typing import Any, Dict, Optional, List
 from contextlib import asynccontextmanager
-from fastapi import APIRouter, FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks
+from fastapi import APIRouter, FastAPI, UploadFile, File, Form, HTTPException, Request, Header, BackgroundTasks, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from starlette.background import BackgroundTask
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 import recut
 import layout_ranges
 import watermarked
@@ -706,7 +706,9 @@ def _template_caption_fonts_dir(clip, output_dir, font_name):
     caption = (application.get('resolved_recipe') or {}).get('captions') or {}
     asset_id = caption.get('font_asset_id')
     if not asset_id or caption.get('font_family') != font_name:
-        return None
+        from template_system.adapters.font_lookup import windows_font
+        installed, fallback = windows_font(font_name) if font_name else (None, False)
+        return str(installed.parent) if installed and not fallback else None
     from template_system.storage import LocalTemplateStorage
     root = Path(output_dir) / 'templates'
     if not root.is_dir():
@@ -817,6 +819,12 @@ def _burn_caption_style(video_path, out_path, sub_path, transcript, start, end,
             bg_opacity=s["bg_opacity"], effect=s["effect"],
             base_opacity=s["base_opacity"], uppercase=s["uppercase"],
             reveal=s["reveal"], shadow=s["shadow"])
+        anchor = (style or {}).get("anchor")
+        aspect = (style or {}).get("canvas_aspect")
+        if (isinstance(anchor, (list, tuple)) and len(anchor) == 2
+                and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in anchor)
+                and isinstance(aspect, (int, float)) and 0 < aspect <= 10):
+            opts.update(anchor=anchor, canvas_aspect=aspect)
         if max_chars is not None:
             opts["max_chars"] = max_chars
         if max_duration is not None:
@@ -920,6 +928,20 @@ def _template_recut_options(clip, output_dir, transcript, duration, *, reframe):
         return output
 
     return {'postprocessor': apply_layers, 'template_layout': layout, 'template_background': background}
+
+
+def _recut_template_application(clip, output_dir, ranges, output_format, *, manual=False):
+    """Refresh template adaptation after a successful source-based rerender."""
+    application = clip.get('template_application')
+    if not application:
+        return None
+    from template_system.generation import read_reference_layout, update_layout_note
+    from template_system.storage import LocalTemplateStorage
+    updated = dict(application)
+    storage = LocalTemplateStorage(Path(output_dir) / 'templates')
+    layout = read_reference_layout(storage, application['template_id'])
+    update_layout_note(updated, layout, ranges, output_format, manual=manual)
+    return updated
 
 
 def _recover_jobs_from_disk():
@@ -1271,7 +1293,7 @@ def _install_drain_signal_handler():
 def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, watermark,
                            webhook_url=None, webhook_secret=None, base_url=None,
                            partial=None, source_cap_minutes=None, skip_statics=False,
-                           via_api_key=False, community_candidate_id=None):
+                           via_api_key=False, community_candidate_id=None, whisper_gpu=None):
     try:
         path = os.path.join(OUTPUT_DIR, job_id, _RESUME_FILE)
         with open(path, "w") as f:
@@ -1297,6 +1319,7 @@ def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, water
                 "skip_statics": bool(skip_statics),
                 "via_api_key": bool(via_api_key),
                 "community_candidate_id": community_candidate_id,
+                "whisper_gpu": whisper_gpu,
             }, f)
         return True
     except Exception as e:
@@ -1373,6 +1396,8 @@ def _resume_interrupted_jobs() -> set:
 
         # Rebuild the environment without storing secrets in the manifest.
         env = child_env()
+        if m.get("whisper_gpu") in ("0", "1"):
+            env["CLIPPY_WHISPER_GPU"] = m["whisper_gpu"]
         if m.get("watermark"):
             env["WATERMARK"] = "1"
         else:
@@ -2796,7 +2821,7 @@ async def get_local_whisper_model():
     """Return Whisper choices and the user's separately managed model selection."""
     from clippy_local_models import (
         WHISPER_MODELS, get_whisper_selection, list_download_tasks,
-        models_root, validate_whisper_model_path,
+        models_root, validate_whisper_model_path, whisper_hardware_acceleration,
     )
 
     selected = get_whisper_selection()
@@ -2818,6 +2843,8 @@ async def get_local_whisper_model():
         })
     return {
         "selection": selected,
+        "hardware_acceleration": whisper_hardware_acceleration(),
+        "device_override": bool(os.environ.get("WHISPER_DEVICE")),
         "models": catalog,
         "downloads": list_download_tasks(),
         "model_storage": str(models_root()),
@@ -2826,6 +2853,21 @@ async def get_local_whisper_model():
             "setup. Whisper model weights are separate and are managed here."
         ),
     }
+
+
+class WhisperHardwareSettingsRequest(BaseModel):
+    hardware_acceleration: StrictBool
+
+
+@app.post("/api/local-models/whisper/hardware")
+async def set_whisper_hardware(payload: WhisperHardwareSettingsRequest):
+    from clippy_local_models import update_whisper_preferences
+
+    try:
+        update_whisper_preferences(hardware_acceleration=payload.hardware_acceleration)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail="Could not save Whisper settings.") from exc
+    return {"hardware_acceleration": payload.hardware_acceleration}
 
 
 @app.post("/api/local-models/whisper/select")
@@ -3170,7 +3212,25 @@ def _template_system_storage():
     return LocalTemplateStorage(Path(DATA_DIR) / "templates")
 
 
-def _public_template_system_document(document) -> Dict[str, Any]:
+def _public_template_system_document(document, storage=None) -> Dict[str, Any]:
+    saved_layout = None
+    if storage is not None and any(asset.id == "reference_report" for asset in document.assets):
+        from template_system.storage import TemplateStorageError
+
+        try:
+            _, path = storage.get_asset(document.id, "reference_report")
+            archive = json.loads(path.read_text(encoding="utf-8"))
+            review = archive.get("review") if isinstance(archive, dict) else None
+            layout = review.get("layout") if isinstance(review, dict) else None
+            if isinstance(layout, dict):
+                saved_layout = {key: layout[key] for key in ("kind", "top_percent", "content_fit")
+                                if key in layout}
+                if (saved_layout.get("kind") in {"camera_above_content", "camera_below_content"}
+                        and not saved_layout.get("content_fit")
+                        and archive.get("content_fit") in {"cover", "contain"}):
+                    saved_layout["content_fit"] = archive["content_fit"]
+        except (OSError, ValueError, TemplateStorageError):
+            _TEMPLATE_ANALYSIS_LOG.warning("Could not read saved layout for template %s", document.id)
     return {
         "id": document.id,
         "revision": document.revision,
@@ -3183,6 +3243,7 @@ def _public_template_system_document(document) -> Dict[str, Any]:
         "analysis_limitations": list(document.analysis.limitations),
         "capabilities": [item.model_dump(mode="json") for item in document.capabilities],
         "recipe": document.recipe.model_dump(mode="json"),
+        "saved_layout": saved_layout,
     }
 
 
@@ -3197,7 +3258,22 @@ def _public_template_analysis_job(
     result = {key: job.get(key) for key in public_fields}
     if include_report:
         result["report"] = store.get_report(job["id"])
+        if job.get("status") in {"completed", "partial"}:
+            from template_system.layout_measurement import report_with_boundary
+            result["report"] = report_with_boundary(store, job["id"], result["report"])
         result["review"] = store.get_review(job["id"])
+        if (
+            job.get("status") in {"completed", "partial"}
+            and result["report"]
+            and result["report"].get("ai_status") in {"complete", "partial"}
+            and result["report"].get("ai_report")
+        ):
+            from template_system.layout_catalog import suggested_layout
+            result["suggested_layout"] = suggested_layout(
+                result["report"]["ai_report"], {**result["review"], "layout": None},
+                (result["report"].get("deterministic") or {}).get("horizontal_boundary"),
+                include_unreviewed=True,
+            )
     return result
 
 
@@ -3424,7 +3500,8 @@ async def get_template_analysis_job(job_id: str):
     _reference_templates_local_only()
     store = _template_analysis_store()
     try:
-        return {"job": _public_template_analysis_job(store, store.get(job_id), include_report=True)}
+        job = await asyncio.to_thread(store.get, job_id)
+        return {"job": await asyncio.to_thread(_public_template_analysis_job, store, job, include_report=True)}
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Template analysis job not found.")
     except ValueError as exc:
@@ -3484,6 +3561,89 @@ async def choose_template_analysis_layout(job_id: str, request: TemplateAnalysis
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+class TemplateCatalogLayoutRequest(BaseModel):
+    layout: dict | None
+
+
+_FONT_MODEL_LOCK = asyncio.Lock()
+
+
+def _font_classifier_dir():
+    from clippy_local_models import models_root
+    return models_root() / 'font-classifier'
+
+
+class TemplateFontLabelRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=120)
+
+
+@app.post('/api/template-analysis/font-label')
+async def resolve_template_font_label(request: TemplateFontLabelRequest):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.adapters.google_fonts import resolve_model_label
+    result = await asyncio.to_thread(resolve_model_label, request.label)
+    if not result:
+        raise HTTPException(status_code=404, detail='No verified downloadable font matched this label.')
+    return result
+
+
+@app.get('/api/template-analysis/font-model')
+async def template_font_model_status():
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.font_classifier import model_status
+    return await asyncio.to_thread(model_status, _font_classifier_dir())
+
+
+@app.post('/api/template-analysis/font-model')
+async def install_template_font_model():
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.font_classifier import install_model
+    try:
+        async with _FONT_MODEL_LOCK:
+            return await asyncio.to_thread(install_model, _font_classifier_dir())
+    except Exception:
+        _TEMPLATE_ANALYSIS_LOG.exception('Font classifier download failed')
+        raise HTTPException(status_code=502, detail='Could not download or verify the font analyzer. Check the connection and try again.') from None
+
+
+@app.post('/api/template-analysis/jobs/{job_id}/fonts/{region_id}')
+async def analyze_template_font(job_id: str, region_id: str):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    from template_system.font_classifier import find_fonts
+    store = _template_analysis_store()
+    try:
+        store.get(job_id)
+        report = store.get_report(job_id) or {}
+        regions = (report.get('ai_report') or {}).get('text_regions') or []
+        region = next((item for item in regions if item.get('id') == region_id), None)
+        if not region or not region.get('evidence'):
+            raise HTTPException(status_code=404, detail='Text finding or evidence not found.')
+        evidence = store.evidence_path(job_id, region['evidence'][0]['asset_id'])
+        async with _FONT_MODEL_LOCK:
+            matches = await asyncio.to_thread(find_fonts, evidence, region['box'], _font_classifier_dir())
+        return {'suggestions': [{'label': item['label']} for item in matches]}
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail='Analysis, evidence, or font analyzer model is unavailable.') from None
+    except ValueError:
+        raise HTTPException(status_code=422, detail='The text region could not be analyzed.') from None
+
+
+@app.patch("/api/template-analysis/jobs/{job_id}/catalog-layout")
+async def choose_template_catalog_layout(job_id: str, request: TemplateCatalogLayoutRequest):
+    _assert_data_storage_available()
+    _reference_templates_local_only()
+    try:
+        return {"review": _template_analysis_store().choose_catalog_layout(job_id, request.layout)}
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Template analysis job not found.")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 class TemplateAnalysisDraftRequest(BaseModel):
     class Config:
         extra = "forbid"
@@ -3514,7 +3674,7 @@ async def save_template_analysis_draft(job_id: str, request: TemplateAnalysisDra
             tags=request.tags,
         )
         _TEMPLATE_ANALYSIS_LOG.info("Reviewed reference template draft created: job_id=%s template_id=%s revision=%s", job_id, document.id, document.revision)
-        return {"template": _public_template_system_document(document)}
+        return {"template": _public_template_system_document(document, template_storage)}
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Template analysis job not found.")
     except ReferenceDraftError as exc:
@@ -3529,8 +3689,12 @@ async def list_template_system_documents():
     _reference_templates_local_only()
     diagnostic_id = uuid.uuid4().hex[:12]
     try:
-        documents = await asyncio.to_thread(_template_system_storage().list)
-        return {"templates": [_public_template_system_document(item) for item in documents]}
+        storage = _template_system_storage()
+
+        def list_saved_templates():
+            return [_public_template_system_document(item, storage) for item in storage.list()]
+
+        return {"templates": await asyncio.to_thread(list_saved_templates)}
     except Exception:
         _TEMPLATE_ANALYSIS_LOG.exception(
             "Could not read local template library: diagnostic_id=%s", diagnostic_id
@@ -3544,35 +3708,33 @@ async def list_template_system_documents():
         ) from None
 
 
-@app.get("/api/template-library/templates/{template_id}/compatibility")
-async def get_template_system_compatibility(template_id: str):
-    """Return conservative compatibility for every renderer without applying a template."""
+@app.delete("/api/template-library/templates/{template_id}")
+async def delete_template_system_document(template_id: str, revision: int = Query(ge=1)):
     _assert_data_storage_available()
     _reference_templates_local_only()
-    from template_system.capabilities import check_compatibility
-    from template_system.storage import TemplateNotFound
+    from template_system.storage import (
+        TemplateIntegrityError, TemplateNotFound, TemplateRevisionConflict,
+    )
 
     try:
-        document = await asyncio.to_thread(_template_system_storage().get, template_id)
+        await asyncio.to_thread(
+            _template_system_storage().delete, template_id, expected_revision=revision
+        )
     except TemplateNotFound:
-        raise HTTPException(status_code=404, detail="Template not found.")
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail="Template not found.") from None
+    except TemplateRevisionConflict:
+        raise HTTPException(
+            status_code=409, detail="This template changed. Review the updated template before deleting it."
+        ) from None
+    except TemplateIntegrityError:
+        raise HTTPException(status_code=409, detail="Clippy could not safely delete this template.") from None
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid template ID.") from None
+    except OSError:
+        _TEMPLATE_ANALYSIS_LOG.exception("Could not delete local template: template_id=%s", template_id)
+        raise HTTPException(status_code=500, detail="Could not delete the template from local storage.") from None
 
-    backends = ("python_ffmpeg", "remotion_preview", "remotion_render")
-    reports = {
-        backend: check_compatibility(document.recipe, backend).as_dict()
-        for backend in backends
-    }
-    _TEMPLATE_ANALYSIS_LOG.info(
-        "Template renderer compatibility inspected: template_id=%s revision=%s",
-        document.id, document.revision,
-    )
-    return {
-        "template_id": document.id,
-        "revision": document.revision,
-        "reports": reports,
-    }
+    return {"deleted": True}
 
 
 @app.post("/api/template-analysis/jobs/{job_id}/retry-ai", status_code=202)
@@ -4054,6 +4216,9 @@ async def process_endpoint(
             raise
         cmd.extend(["--template-id", template_id])
     env = child_env()
+    if env.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in {"1", "true", "yes"}:
+        from clippy_local_models import whisper_hardware_acceleration
+        env["CLIPPY_WHISPER_GPU"] = "1" if whisper_hardware_acceleration() else "0"
     if not paid_allowed:
         # Daily paid-proxy budget hit: this job runs on the free routes only.
         env.pop("PROXY_URL", None)
@@ -4428,6 +4593,7 @@ async def process_endpoint(
         source_cap_minutes=source_cap, skip_statics=skip_statics,
         via_api_key=jobs[job_id]['via_api_key'],
         community_candidate_id=community_candidate_id,
+        whisper_gpu=env.get('CLIPPY_WHISPER_GPU'),
     )
     if community_candidate_claimed:
         if not manifest_written:
@@ -5654,6 +5820,10 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                    # path, which never reframes): captions follow them.
                    'layout_ranges': layout_ranges.read(
                        os.path.join(output_dir, _clean_recut_name))}
+        if not fast and clip.get('template_application'):
+            updates['template_application'] = _recut_template_application(
+                clip, output_dir, updates['layout_ranges'], data.get('output_format', 'auto'),
+                manual=force_strategy is not None)
         # Per-scene manual framing is keyed by scene indices of a specific cut;
         # this render neither applied it nor can it survive a changed cut, so
         # clear it rather than let /scenes serve stale overrides against the
@@ -6246,6 +6416,10 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
             'crop_overrides': {str(k): v for k, v in overrides.items()},
             'layout_ranges': layout_ranges.read(os.path.join(output_dir, _clean)),
         }
+        if clip.get('template_application'):
+            updates['template_application'] = _recut_template_application(
+                clip, output_dir, updates['layout_ranges'], data.get('output_format', 'auto'),
+                manual=force_strategy is not None or bool(overrides))
         clip.update(updates)
         data['shorts'] = clips
         with open(json_files[0], 'w') as f:

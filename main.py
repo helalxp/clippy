@@ -1582,6 +1582,8 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
     """
     # v2 engine: analyze downscaled, render natively in ffmpeg. Any failure
     # falls back to the v1 frame loop below so a v2 edge case can't kill jobs.
+    if os.environ.get("REFRAME_ENGINE", "v2").strip().lower() == "v1" and template_layout is not None:
+        raise RuntimeError("Template layout requires the v2 reframe engine.")
     if os.environ.get("REFRAME_ENGINE", "v2").strip().lower() != "v1":
         try:
             import reframe_v2
@@ -1599,9 +1601,9 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
             # through to v1 would quietly return an automatically framed clip,
             # and the user would see their correction vanish with no reason
             # given — so surface the failure instead of discarding their input.
-            if crop_overrides or force_strategy:
+            if crop_overrides or force_strategy or template_layout is not None:
                 raise RuntimeError(
-                    f"manual framing needs the v2 reframe engine, which failed "
+                    f"requested framing needs the v2 reframe engine, which failed "
                     f"({type(e).__name__}: {e})") from e
             print(f"   ⚠️ Reframe v2 failed ({type(e).__name__}: {e}) — "
                   f"falling back to v1 frame loop")
@@ -2664,6 +2666,9 @@ if __name__ == '__main__':
                     # seam there, and /api/subtitle needs it again later.
                     import layout_ranges as _layouts
                     clip['layout_ranges'] = _layouts.read(clip_final_path)
+                    camera_diagnostics = _layouts.read_camera_diagnostics(clip_final_path)
+                    if camera_diagnostics:
+                        clip['camera_diagnostics'] = camera_diagnostics
                     # The hook was written from the transcript alone. When the
                     # render put this clip's meaning on the screen, rewrite hook
                     # and title from three of its frames BEFORE burning them.
@@ -2691,17 +2696,20 @@ if __name__ == '__main__':
                                 for item in clip.get('layout_ranges') or []):
                             clip['template_application']['warnings'].append(
                                 'The template background may differ in screen-focused scenes.')
-                        if reference_layout is not None:
-                            layout_ranges = clip.get('layout_ranges') or []
-                            inset_count = sum(1 for item in layout_ranges if item.get('layout') == 'inset')
-                            clip['template_application']['layout_adaptation'] = (
-                                'camera_and_screen' if inset_count else 'source_layout')
-                            if not inset_count:
-                                clip['template_application']['warnings'].append(
-                                    'A camera inset could not be confirmed in this clip, so the layout was adapted to the available footage.')
-                            elif inset_count < len(layout_ranges):
-                                clip['template_application']['warnings'].append(
-                                    'The camera layout was used where a camera was detected; other scenes use their source layout.')
+                        from template_system.generation import update_layout_note
+                        update_layout_note(clip['template_application'], reference_layout,
+                                           clip.get('layout_ranges'), output_format)
+                        if camera_diagnostics:
+                            clip['template_application']['camera_diagnostics'] = camera_diagnostics
+                            diagnostic_notes = {
+                                'candidate_not_found': 'No stable camera candidate was found; the source layout was retained.',
+                                'candidate_rejected': 'The candidate was not verified as a live camera; the source layout was retained.',
+                                'verification_uncertain': 'Camera verification was inconclusive; the source layout was retained.',
+                                'detection_unavailable': 'Camera detection was unavailable; the source layout was retained.',
+                            }
+                            diagnostic_note = diagnostic_notes.get(camera_diagnostics.get('outcome'))
+                            if diagnostic_note:
+                                clip['template_application']['warnings'].append(diagnostic_note)
                         if applied.metadata['resolved_recipe']['captions']['enabled']:
                             clip['caption_style'] = caption_style_for_editor(
                                 applied.metadata['resolved_recipe']['captions'],

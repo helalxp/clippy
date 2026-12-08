@@ -170,9 +170,9 @@ class AnalysisJobStore:
 
     def get(self, job_id: str) -> dict[str, Any]:
         path = self._manifest_path(job_id)
-        if path.is_symlink() or not path.is_file():
-            raise FileNotFoundError(job_id)
-        with self._lock(str(path)):
+        with self._lock(str(path.parent)):
+            if path.is_symlink() or not path.is_file():
+                raise FileNotFoundError(job_id)
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
@@ -189,7 +189,7 @@ class AnalysisJobStore:
         if set(changes) - allowed:
             raise ValueError("unsupported template analysis job field")
         path = self._manifest_path(job_id)
-        with self._lock(str(path)):
+        with self._lock(str(path.parent)):
             if path.is_symlink() or not path.is_file():
                 raise FileNotFoundError(job_id)
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -201,9 +201,10 @@ class AnalysisJobStore:
     def save_report(self, job_id: str, report: dict[str, Any]) -> None:
         directory = self._job_dir(job_id)
         path = directory / "report.json"
-        if path.is_symlink():
-            raise ValueError("analysis report path cannot be a symbolic link")
-        with self._lock(str(path)):
+        with self._lock(str(directory)):
+            self.get(job_id)
+            if path.is_symlink():
+                raise ValueError("analysis report path cannot be a symbolic link")
             self._atomic_json(path, report)
 
     def get_report(self, job_id: str) -> dict[str, Any] | None:
@@ -316,7 +317,7 @@ class AnalysisJobStore:
         from .reviews import ReviewDocument
 
         directory = self._job_dir(job_id)
-        with self._lock(str(directory)), self._lock(str(self._manifest_path(job_id))):
+        with self._lock(str(directory)):
             if self.get(job_id).get("status") in {"queued", "running"}:
                 raise ValueError("Wait for the analysis before choosing a layout.")
             report = self.get_report(job_id) or {}
@@ -327,7 +328,21 @@ class AnalysisJobStore:
             if any(x["target_type"] == "compositions" and x["target_id"] == composition_id
                    and x["decision"] == "rejected" for x in payload["items"]):
                 raise ValueError("This layout was rejected in Evidence.")
-            payload.update(preferred_composition_id=composition_id, updated_at=_now())
+            payload.update(preferred_composition_id=composition_id, layout=None, updated_at=_now())
+            document = ReviewDocument.model_validate(payload).model_dump(mode="json")
+            self._atomic_json(directory / "review.json", document)
+            return document
+
+    def choose_catalog_layout(self, job_id: str, layout: dict[str, Any] | None) -> dict[str, Any]:
+        from .reviews import CatalogLayout, ReviewDocument
+
+        selected = CatalogLayout.model_validate(layout) if layout is not None else None
+        directory = self._job_dir(job_id)
+        with self._lock(str(directory)):
+            if self.get(job_id).get("status") in {"queued", "running"}:
+                raise ValueError("Wait for the analysis before choosing a layout.")
+            payload = self.get_review(job_id)
+            payload.update(layout=selected.model_dump(mode="json") if selected else None, updated_at=_now())
             document = ReviewDocument.model_validate(payload).model_dump(mode="json")
             self._atomic_json(directory / "review.json", document)
             return document
@@ -369,7 +384,7 @@ class AnalysisJobStore:
 
     def queue_ai_retry(self, job_id: str) -> dict[str, Any]:
         """Queue a retry on the same report, without changing its saved evidence."""
-        with self._lock(str(self._manifest_path(job_id))):
+        with self._lock(str(self._job_dir(job_id))):
             job = self.get(job_id)
             if not job.get("gemini_consent"):
                 raise ValueError("This report was not authorized for Gemini analysis.")
@@ -386,7 +401,7 @@ class AnalysisJobStore:
     def request_cancel(self, job_id: str) -> dict[str, Any]:
         """Set cancellation under the same lock used by terminal finalization."""
         path = self._manifest_path(job_id)
-        with self._lock(str(path)):
+        with self._lock(str(path.parent)):
             if path.is_symlink() or not path.is_file():
                 raise FileNotFoundError(job_id)
             try:
@@ -420,7 +435,7 @@ class AnalysisJobStore:
         if ai_status not in {"complete", "partial", "failed", "not_consented", "cancelled"}:
             raise ValueError("invalid terminal AI status")
         path = self._manifest_path(job_id)
-        with self._lock(str(path)):
+        with self._lock(str(path.parent)):
             if path.is_symlink() or not path.is_file():
                 raise FileNotFoundError(job_id)
             try:
@@ -435,10 +450,14 @@ class AnalysisJobStore:
                 status = "cancelled"
                 ai_status = "cancelled"
                 ai_error = "Cancellation was requested while the analysis job was finalizing."
+                if payload.get("retry_ai_only"):
+                    previous = self.get_report(job_id)
+                    if previous is not None:
+                        final_report = previous
+                else:
+                    final_report["ai_report"] = None
                 final_report["ai_status"] = "cancelled"
                 final_report["ai_error"] = ai_error
-                if not payload.get("retry_ai_only"):
-                    final_report["ai_report"] = None
             else:
                 final_report["ai_status"] = ai_status
                 final_report["ai_error"] = ai_error
@@ -498,6 +517,19 @@ class AnalysisJobStore:
                 )
             resumed.append(item["id"])
         return resumed
+
+
+def _add_local_font_matches(report, store, job_id):
+    """Use an already-installed classifier; local matching never downloads a model."""
+    if not report.get('ai_report'):
+        return
+    try:
+        from clippy_local_models import models_root
+        from .font_classifier import local_font_matches
+        report['local_font_matches'] = local_font_matches(
+            report['ai_report'], store, job_id, models_root() / 'font-classifier')
+    except Exception:
+        logger.warning('Local font matching unavailable for job %s', job_id, exc_info=True)
 
 
 def execute_reference_analysis_job(
@@ -678,6 +710,7 @@ def execute_reference_analysis_job(
         report["ai_status"] = ai_status
         report["ai_error"] = ai_error
         report["ai_report"] = ai_report
+        _add_local_font_matches(report, store, job_id)
         finished = store.finish(
             job_id, report, status=final_status,
             ai_status=ai_status, ai_error=ai_error,
@@ -785,5 +818,6 @@ def _execute_ai_retry(store: AnalysisJobStore, job_id: str, *, analyzer_factory=
         logger.exception("Gemini-only retry could not reuse saved evidence: job_id=%s", job_id)
         ai_status = "partial" if report.get("ai_report") else "failed"
         error = "Clippy could not reuse the saved evidence. See backend.log for details."
+    _add_local_font_matches(report, store, job_id)
     store.finish(job_id, report, status="completed" if ai_status == "complete" else "partial",
                  ai_status=ai_status, ai_error=error)

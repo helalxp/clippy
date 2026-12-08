@@ -147,6 +147,40 @@ def _keep_temporally_supported_findings(payload, cut_candidates):
         payload["transitions"] = [t for t in payload["transitions"] if can_classify(t)]
 
 
+def _merge_pass_findings(previous, current):
+    """Retain validated findings across a correction, replacing matching IDs."""
+    merged = dict(previous)
+    for field, value in current.items():
+        if field not in {"compositions", "text_regions", "graphic_overlays"} or not isinstance(value, list):
+            merged[field] = value
+            continue
+        old = list(merged.get(field) or [])
+        incoming_ids = {row.get("id") for row in value if isinstance(row, dict) and row.get("id")}
+        merged[field] = [row for row in old if not isinstance(row, dict) or row.get("id") not in incoming_ids] + value
+    return merged
+
+
+def _valid_findings_without_bad_boxes(payload, errors, allowed, cut_candidates):
+    """Drop whole findings with invalid boxes; never repair or guess coordinates."""
+    bad = {}
+    box_types = {"greater_than", "greater_than_equal", "less_than", "less_than_equal", "normalized_box_overflow"}
+    for error in errors:
+        loc = error["loc"]
+        if (error["type"] not in box_types or len(loc) < 3 or not isinstance(loc[1], int)
+                or loc[0] not in {"compositions", "text_regions", "graphic_overlays"}
+                or not ("box" in loc or "subject_regions" in loc)):
+            return None
+        bad.setdefault(loc[0], set()).add(loc[1])
+    if not bad:
+        return None
+    valid = {field: ([item for i, item in enumerate(value) if i not in bad[field]]
+                     if field in bad else value) for field, value in payload.items()}
+    ReferenceStyleReport.model_validate(valid)
+    _keep_temporally_supported_findings(valid, cut_candidates)
+    validate_report_evidence(ReferenceStyleReport.model_validate(valid), allowed)
+    return valid
+
+
 class GeminiReferenceAnalyzer:
     """Analyze sampled frames only; the original video is never uploaded."""
 
@@ -175,59 +209,19 @@ class GeminiReferenceAnalyzer:
 
     @staticmethod
     def _prompt(result: ReferenceAnalysisResult, supplied_frames) -> str:
-        _, assets = result.to_template_parts()
-        supplied = {(frame.asset_id, frame.timestamp_ms) for frame in supplied_frames}
         frames = [
-            {
-                "asset_id": asset.id,
-                "timestamp_ms": asset.source_timestamp_ms,
-                "width": asset.width,
-                "height": asset.height,
-            }
-            for asset in assets
-            if (asset.id, asset.source_timestamp_ms) in supplied
+            {"asset_id": frame.asset_id, "timestamp_ms": frame.timestamp_ms}
+            for frame in supplied_frames
         ]
-        timestamps = {frame.timestamp_ms for frame in supplied_frames}
-        measurements = [item.to_dict() for item in result.visual_measurements if item.timestamp_ms in timestamps]
         return (
-            "You are a forensic short-form video editor analyzing a FINISHED reference video. "
-            "Describe the editing and graphic treatment visible in the supplied sampled frames. "
-            "Return a JSON object containing findings, not the schema itself.\n\n"
-            "Evidence rules:\n"
-            "- Cite evidence as objects containing only an exact supplied asset_id; do not return timestamp_ms in citations. Clippy adds the exact frame time.\n"
-            "- Keep timestamps in the separate timing fields only when supported by the cited frames.\n"
-            "- Do not invent unseen events, exact durations, or hidden transitions. If timing "
-            "cannot be established from sampled frames, leave time fields null or describe it as unknown.\n"
-            "- A frame sample is evidence of appearance at that instant, not proof that an element "
-            "is continuously visible between samples.\n"
-            "- Bounding boxes are estimates in normalized source-frame coordinates (0..1), with "
-            "origin at top-left. For every box (including each subject region), divide horizontal "
-            "pixel positions and widths by frame width, and vertical positions and heights by frame "
-            "height. Example: y=280 px on a 1024 px frame is y=0.2734. Never output pixel values "
-            "for box coordinates. Include boxes only when visible.\n"
-            "- Font names are visual candidates, NOT verified font identification. Give a short "
-            "ranked candidate list and explain the visual basis. Use no candidate when uncertain.\n"
-            "- Estimate typography, alignment, fill, outline, shadow, backing, line count and "
-            "placement. Separate visually observed facts from uncertain interpretation in notes.\n"
-            "- Identify scene content and editorial purpose at a broad level; do not identify "
-            "real people or guess private attributes.\n"
-            "- Identify visible motion/effects and transition types only when evidence supports them.\n"
-            "- Describe background treatment explicitly: original footage, blurred duplicate, solid fill, gradient, image/video background, or unknown.\n"
-            "- Describe composition explicitly: subject framing, split/stacked/screen/picture-in-picture arrangements, with normalized subject-region boxes where visible.\n"
-            "- For text, report entrance/reveal animation only when sampled evidence supports it; otherwise use unknown.\n"
-            "- For each palette color, provide a valid hex value, a visual role (background/accent/caption/hook/overlay/dominant/other), confidence and frame evidence.\n"
-            "- Omit absent properties. Never fill a field with a guess to satisfy the schema.\n"
-            "- Keep IDs stable and unique within each list. Use concise, useful descriptions.\n\n"
-            "- If you provide any summary, visual_identity, editorial_style or overall_pacing conclusion, cite its supporting frames in overview_evidence. Do not provide unsupported global conclusions.\n"
-            "- Do not return audio_treatment; audio is outside this visual analysis.\n\n"
-            "- For every time-bounded text, effect or scene finding, cited frame timestamps must fall inside the claimed interval.\n"
-            "- A transition timestamp must fall between its cited surrounding frames. If only one frame supports a transition, use that exact timestamp.\n\n"
-            f"VIDEO FACTS:\n{json.dumps(result.probe.to_dict(), sort_keys=True)}\n\n"
-            f"DETERMINISTIC CUT CANDIDATES (seconds):\n{json.dumps(list(getattr(result, 'scene_boundaries_seconds', ())))}\n\n"
-            f"SUPPLIED FRAMES (only valid evidence references):\n{json.dumps(frames, sort_keys=True)}\n\n"
-            f"DETERMINISTIC PIXEL MEASUREMENTS (do not call these semantic detections):\n"
-            f"{json.dumps(measurements, sort_keys=True)}\n\n"
-            f"ANALYSIS LIMITATIONS:\n{json.dumps(list(result.limitations))}"
+            "Analyze this finished reference for a Clippy render template. Return findings as JSON. "
+            "Cite only supplied asset IDs in evidence; Clippy inserts timestamps. "
+            "Every box must use normalized source-frame fractions, origin top left, and fit inside 0..1. "
+            "Do not guess exact timing; omit absent or uncertain findings. "
+            "Ignore introductions, branded endings, watermarks and gameplay HUD. "
+            "Do not describe grading, transitions, effects, pacing, or irrelevant graphics. "
+            "Use unique finding IDs and concise findings backed by visible evidence. "
+            f"Supplied frames: {json.dumps(frames)}"
         )
 
     def _generate_with_retry(self, *, contents, config, cancel_check=None):
@@ -273,10 +267,21 @@ class GeminiReferenceAnalyzer:
                 f"Could not prepare bounded visual evidence: {exc}"
             ) from exc
 
+        from ..layout_measurement import horizontal_boundary
+        try:
+            boundary = horizontal_boundary(result.samples, evidence_root) or {}
+        except (OSError, TypeError, ValueError):
+            boundary = {}
+        stable = set(boundary.get("supporting_asset_ids", ()))
+        main_frames = [frame for frame in frames if frame.asset_id in stable]
+        # Preserve the full sample when geometry cannot establish a dominant stack.
+        if len(main_frames) >= 4:
+            frames = main_frames
+
         passes = (
-            ("composition and palette", ("schema_version", "summary", "visual_identity", "editorial_style", "overall_pacing", "overview_evidence", "color_palette", "backgrounds", "compositions", "limitations")),
-            ("text and graphics", ("text_regions", "graphic_overlays")),
-            ("motion and timing", ("effects", "transitions", "scenes")),
+            # Keep legacy pass IDs so existing partial jobs still resume.
+            ("composition and palette", ("schema_version", "summary", "overview_evidence", "compositions", "limitations")),
+            ("text and graphics", ("text_regions",)),
         )
         schemas = [
             json.dumps(_gemini_report_schema(fields).model_dump(by_alias=True, exclude_none=True),
@@ -299,20 +304,35 @@ class GeminiReferenceAnalyzer:
         config = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1)
         done = set(completed_passes)
         prior = resume_report or {}
-        combined = {key: prior[key] for label, fields in passes
-                    for key in fields if key in prior}
+        combined = {key: value for key, value in prior.items()
+                    if key in ReferenceStyleReport.model_fields}
         dropped_findings = 0
+        unresolved_boxes = 0
         try:
             for (label, fields), schema in zip(passes, schemas):
                 if label in done:
                     continue
-                from ..evidence_selection import select_frames, PASS_LIMITS, PASS_GUIDANCE
+                salvaged = {field: combined[field] for field in fields
+                            if field in {"compositions", "text_regions", "graphic_overlays"} and field in combined}
+                pending_box_ids = set()
+                from ..evidence_selection import select_frames, PASS_LIMITS
                 for limit in range(min(PASS_LIMITS[label], len(frames)), 0, -1):
                     supplied = select_frames(frames, label, limit, getattr(result, 'scene_boundaries_seconds', ()))
                     labels = [f"Evidence frame asset_id={frame.asset_id}; timestamp_ms={frame.timestamp_ms}"
                               for frame in supplied]
                     prompt = (self._prompt(result, supplied)
-                              + f"\n\nAnalyze only {label}. " + PASS_GUIDANCE[label]
+                              + ("\n\nReport one dominant layout using only catalog_kind values in the schema. "
+                                  "A streamer webcam above gameplay is camera_above_content, not a podcast. "
+                                  "Specify what is in each panel and cite at least two visible samples. "
+                                  "Only report full-width panel bounds when visible; never guess a ratio."
+                                  if label == "composition and palette" else
+                                  "\n\nPrioritize spoken-dialogue captions, including subtitles found on the seam. "
+                                  "Track changing dialogue text across frames rather than titles or HUD. Report one "
+                                  "finding per caption style with tight boxes, normalized position and size, actual "
+                                  "base fill, outline and alignment. Give up to two visually plausible fonts, not "
+                                  "an exact identification, and omit names when uncertain. A separate opening hook "
+                                  "is optional only when high-confidence and visibly independent of dialogue. "
+                                  "Do not transcribe reference words. Omit timing and animation unless evidenced.")
                               + "\nReturn only fields in this pass. If none apply, return {}.\nJSON schema:\n" + schema)
                     image_bytes = sum(4 * ((len(frame.image_bytes) + 2) // 3) + len(json.dumps(text)) + 512
                                       for frame, text in zip(supplied, labels))
@@ -382,6 +402,12 @@ class GeminiReferenceAnalyzer:
                             # cannot overwrite findings validated by another pass.
                             logger.warning("Ignoring out-of-pass fields in Gemini %s: %s", label, sorted(unexpected))
                             payload = {key: value for key, value in payload.items() if key in fields}
+                        if label == "text and graphics" and isinstance(payload.get("text_regions"), list):
+                            payload["text_regions"] = [region for region in payload["text_regions"]
+                                                       if isinstance(region, dict) and (
+                                                           region.get("role") == "caption" or
+                                                           (region.get("role") == "hook" and region.get("confidence") == "high")
+                                                       )]
                         for region in payload.get("text_regions", []):
                             if isinstance(region, dict) and isinstance(region.get("typography"), dict):
                                 typography = region["typography"]
@@ -394,10 +420,15 @@ class GeminiReferenceAnalyzer:
                         if discarded:
                             logger.warning("Gemini %s: discarded %d finding(s) with unverifiable frame IDs", label, discarded)
                             dropped_findings += discarded
+                        corrected_ids = {(field, item.get("id")) for field in ("compositions", "text_regions", "graphic_overlays")
+                                         for item in payload.get(field, []) if isinstance(item, dict) and item.get("id")}
+                        unresolved = pending_box_ids - corrected_ids
+                        unresolved_boxes += len(unresolved)
+                        payload = _merge_pass_findings(salvaged, payload)
                         for field in fields:
                             combined.pop(field, None)
                         combined.update(payload)
-                        if not discarded:
+                        if not discarded and not unresolved:
                             done.add(label)
                         break
                     except json.JSONDecodeError as exc:
@@ -416,6 +447,22 @@ class GeminiReferenceAnalyzer:
                             for error in exc.errors(include_url=False, include_context=False, include_input=False)
                         )
                         if invalid_box:
+                            for error in exc.errors(include_url=False, include_context=False, include_input=False):
+                                loc = error["loc"]
+                                if len(loc) >= 3 and isinstance(loc[1], int) and loc[0] in {"compositions", "text_regions", "graphic_overlays"} and ("box" in loc or "subject_regions" in loc):
+                                    rows = payload.get(loc[0], [])
+                                    if isinstance(rows, list) and loc[1] < len(rows) and isinstance(rows[loc[1]], dict):
+                                        pending_box_ids.add((loc[0], rows[loc[1]].get("id") or f"__missing_{loc[1]}"))
+                            try:
+                                valid = _valid_findings_without_bad_boxes(
+                                    payload, exc.errors(include_url=False, include_context=False, include_input=False),
+                                    allowed, getattr(result, "scene_boundaries_seconds", ()),
+                                )
+                                if valid is not None:
+                                    salvaged = _merge_pass_findings(salvaged, valid)
+                                    combined.update(salvaged)
+                            except (ValueError, KeyError, TypeError):
+                                logger.warning("Gemini %s contained other invalid findings; keeping earlier results", label)
                             if not correction_attempt:
                                 logger.warning("Gemini %s returned an invalid box; requesting one correction", label)
                                 correction = box_correction
@@ -440,6 +487,14 @@ class GeminiReferenceAnalyzer:
             raise
 
         report = ReferenceStyleReport.model_validate(combined)
+        if unresolved_boxes:
+            exc = GeminiReferenceAnalysisError(
+                f"Gemini left {unresolved_boxes} out-of-bounds finding(s) uncorrected; valid findings were kept."
+            )
+            exc.completed_passes = tuple(label for label, _ in passes if label in done)
+            if self._has_findings(report):
+                exc.partial_report = report
+            raise exc
         if dropped_findings:
             exc = GeminiReferenceAnalysisError(
                 f"Clippy could not verify the evidence for {dropped_findings} AI finding(s) and left them out."

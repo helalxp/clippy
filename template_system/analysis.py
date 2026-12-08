@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from .models import AnalysisEvidence, TemplateAnalysis, TemplateAsset
-from .visuals import FrameVisualMeasurement, VisualMeasurementError, measure_visual_samples
+from .visuals import FrameVisualMeasurement
 
 
 class ReferenceAnalysisError(RuntimeError):
@@ -596,23 +596,12 @@ def analyze_reference_video(
 
     if not samples:
         raise ReferenceAnalysisError("no reference frames could be sampled")
-    report("visual_measurement", 0.82)
-    visual_measurements: tuple[FrameVisualMeasurement, ...] = ()
-    try:
-        visual_measurements = measure_visual_samples(samples, frame_dir)
-    except VisualMeasurementError as exc:
-        limitations.append(f"Deterministic visual measurements unavailable: {exc}")
     coverage = {
         "media_probe": 1.0,
         "scene_detection": 1.0 if scene_ok else 0.0,
         "frame_sampling": len(samples) / len(timestamps),
-        "visual_measurements": len(visual_measurements) / len(samples),
     }
-    status = (
-        "complete"
-        if scene_ok and sample_failures == 0 and len(visual_measurements) == len(samples)
-        else "partial"
-    )
+    status = "complete" if scene_ok and sample_failures == 0 else "partial"
     report("complete", 1.0)
     return ReferenceAnalysisResult(
         probe=probe,
@@ -621,5 +610,4 @@ def analyze_reference_video(
         coverage=coverage,
         limitations=tuple(limitations),
         status=status,
-        visual_measurements=visual_measurements,
     )

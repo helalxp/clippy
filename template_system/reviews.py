@@ -11,7 +11,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator, model_serializer
 
 from .reference_report import EvidenceFrame, NormalizedBox, ReferenceStyleReport, validate_report_evidence
 
@@ -239,6 +239,40 @@ class ReviewItem(BaseModel):
         return self
 
 
+class CatalogLayout(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["full_frame", "camera_above_content", "camera_below_content",
+                  "picture_in_picture", "two_speakers_stacked", "two_speakers_side_by_side", "custom"]
+    top_percent: int | None = Field(default=None, ge=5, le=95, strict=True)
+    content_fit: Literal["cover", "contain"] | None = None
+    pip_corner: Literal["top_left", "top_right", "bottom_left", "bottom_right"] | None = None
+    pip_width_percent: int | None = Field(default=None, ge=20, le=45, strict=True)
+
+    @model_validator(mode="after")
+    def camera_split_is_renderable(self) -> "CatalogLayout":
+        if self.content_fit is not None and self.kind not in {"camera_above_content", "camera_below_content"}:
+            raise ValueError("content_fit requires a stacked camera and content layout")
+        if self.kind != "picture_in_picture" and (self.pip_corner is not None or self.pip_width_percent is not None):
+            raise ValueError("picture-in-picture settings require a picture-in-picture layout")
+        if self.top_percent is not None:
+            if self.kind == "camera_above_content" and not 10 <= self.top_percent <= 75:
+                raise ValueError("camera panel must be between 10% and 75%")
+            if self.kind == "camera_below_content" and not 25 <= self.top_percent <= 90:
+                raise ValueError("camera panel must be between 10% and 75%")
+            if self.kind == "two_speakers_stacked" and self.top_percent != 50:
+                raise ValueError("stacked speakers currently require a 50% split")
+        return self
+
+    @model_serializer(mode="wrap")
+    def omit_unset_pip_geometry(self, handler):
+        data = handler(self)
+        for key in ("pip_corner", "pip_width_percent", "content_fit"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
+
 class ReviewDocument(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -247,6 +281,7 @@ class ReviewDocument(BaseModel):
     updated_at: datetime | None = None
     items: list[ReviewItem] = Field(default_factory=list, max_length=1024)
     preferred_composition_id: str | None = Field(default=None, min_length=1, max_length=80)
+    layout: CatalogLayout | None = None
 
     @field_validator("updated_at")
     @classmethod
@@ -304,6 +339,12 @@ def _target_exists(report: ReferenceStyleReport, target_type: str, target_id: st
 
 def apply_review_decision(store, job_id: str, request: ReviewDecisionRequest) -> dict:
     """Validate a target against the saved visual report, then persist a decision."""
+    directory = store._job_dir(job_id)
+    with store._lock(str(directory)):
+        return _apply_review_decision_locked(store, job_id, request)
+
+
+def _apply_review_decision_locked(store, job_id: str, request: ReviewDecisionRequest) -> dict:
     store.get(job_id)
     wrapper = store.get_report(job_id)
     if not wrapper:
