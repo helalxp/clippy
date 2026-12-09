@@ -6,8 +6,6 @@ import SubtitleModal from './SubtitleModal';
 import HookModal from './HookModal';
 import TranslateModal from './TranslateModal';
 import Modal from './ui/Modal';
-import WatermarkModal, { watermarkNoticeDismissed } from './WatermarkModal';
-import { useAuth } from '../contexts/AuthContext';
 import { renderInBrowser } from '../lib/renderInBrowser';
 import { captionPreviewFile } from '../lib/captionPreview';
 
@@ -29,7 +27,7 @@ function formatDuration(clip) {
     return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`;
 }
 
-export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, elevenLabsKey, isManaged, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onStateChange, onEditClip = null, onReframeClip = null, onUpgrade = null }) {
+export default function ResultCard({ clip, index, jobId, geminiApiKey, elevenLabsKey, onPlay, onPause, onBulkSubtitle, clipCount = 1, bulkProgress, initialState = null, onEditClip = null, onReframeClip = null }) {
     // The "why" line is clamped to two lines so cards in a row stay level;
     // when it overflows, a hover (desktop) or tap (touch) shows the whole
     // sentence in a popover that floats over the card instead of growing it.
@@ -57,8 +55,6 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
     const [watermarkY, setWatermarkY] = useState(0.72);
     const [watermarkWidth, setWatermarkWidth] = useState(0.18);
     const [isApplyingWatermark, setIsApplyingWatermark] = useState(false);
-    const [showWatermarkModal, setShowWatermarkModal] = useState(false);
-    const { plan } = useAuth();
     const videoRef = React.useRef(null);
     // Pristine base clip (no burned subtitles/hook), stable regardless of how
     // clip.video_url mutates after server edits. Used as the compositing base
@@ -71,28 +67,6 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
     };
     const originalVideoUrl = getApiUrl((clip.video_url || '').replace(/[^/]+$/, stripBurns((clip.video_url || '').split('/').pop())));
     const [currentVideoUrl, setCurrentVideoUrl] = useState(getApiUrl(clip.video_url));
-    // Where the <video> element pulls its bytes from. The clips are archived to
-    // R2 anyway, and R2 egress is free and edge-served, while /videos is served
-    // by the same single-worker API process that is running the renders. So play
-    // from R2 when possible.
-    //
-    // ONLY when R2 holds exactly the file the server considers current for this
-    // clip (durable.filename === serverVideoFile). Every server-side edit sends
-    // input_filename: serverVideoFile and rewrites clip.video_url, but the R2
-    // re-archive behind it is fire-and-forget, so for a few seconds the durable
-    // copy is the PRE-edit clip. Preferring it blindly would silently show the
-    // clip without the subtitles/hook the user just burned.
-    //
-    // This is display-only: currentVideoUrl remains the source of truth for the
-    // download button and for every server operation, so no edit can be routed
-    // to the wrong file by this.
-    const [durableSrc, setDurableSrc] = useState(null);
-    const [durableFailed, setDurableFailed] = useState(false);
-    // Switching src reloads the element and restarts playback, so the durable copy
-    // is only ever adopted before the user has touched this player. After an edit
-    // the chase in App.jsx can land while they are watching the result, and losing
-    // their position to save a few seconds of buffering is a bad trade.
-    const [hasPlayed, setHasPlayed] = useState(false);
 
     // Desktop downloads are streamed through native file writes so WebView2
     // cannot silently swallow an <a download> click. Edited Remotion previews
@@ -208,31 +182,8 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
     // its clip prop. Remember the previous filename so that stale props cannot
     // switch the player back to the pre-edit video during that refresh window.
     const pendingLocalEditPreviousFile = useRef(null);
-    const [videoErrored, setVideoErrored] = useState(false);
     const [resolution, setResolution] = useState(null);
 
-    // Adopt the durable copy only while it matches the current server file, and
-    // pin the first signed URL seen for that file: /api/history mints a fresh
-    // signature on every call, and swapping src mid-playback restarts the video.
-    useEffect(() => {
-        if (durable?.url && durable.filename && durable.filename === serverVideoFile && !hasPlayed) {
-            setDurableSrc((prev) => prev || durable.url);
-        } else {
-            setDurableSrc(null);
-        }
-    }, [durable?.url, durable?.filename, serverVideoFile, hasPlayed]);
-
-    // If the local video failed and a durable R2 URL is (now) available, use it.
-    // Handles the race where the video errors before the durable URL has loaded.
-    // Deliberately NOT version-gated: reaching here means the local file is gone
-    // (retention sweep after a reload), so an older durable copy still beats a
-    // broken player.
-    useEffect(() => {
-        if (videoErrored && durable?.url && currentVideoUrl !== durable.url) {
-            setCurrentVideoUrl(durable.url);
-            setVideoErrored(false);
-        }
-    }, [videoErrored, durable, currentVideoUrl]);
 
     // When an external refresh changes this clip's server file (e.g. bulk
     // subtitles applied from another card), adopt it so the card shows the
@@ -255,10 +206,6 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
         if (serverName && serverName !== serverVideoFile) {
             setServerVideoFile(serverName);
             setCurrentVideoUrl(serverUrl);
-            setDurableSrc(null);
-            setDurableFailed(false);
-            setVideoErrored(false);
-            setHasPlayed(false);
             if (videoRef.current) videoRef.current.load();
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -299,7 +246,6 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
     const stateReported = React.useRef(false);
     useEffect(() => {
         if (!stateReported.current) { stateReported.current = true; return; }
-        onStateChange?.(index, { activeLayers, serverVideoFile });
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [activeLayers, serverVideoFile]);
 
@@ -336,7 +282,7 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
 
             // Managed (paid) users get the Gemini key resolved server-side;
             // only BYOK/self-host needs a local key.
-            if (!apiKey && !isManaged) {
+            if (!apiKey) {
                 throw new Error("Gemini API Key is missing. Please set it in Settings.");
             }
             const geminiHeaders = apiKey ? { 'X-Gemini-Key': apiKey } : {};
@@ -505,14 +451,8 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
             if (!data.video_url) throw new Error('The server did not return the rendered clip.');
             const serverUrl = getApiUrl(data.video_url);
             const newServerFile = data.video_url.split('/').pop();
-            // Prevent the parent's not-yet-refreshed clip prop from reverting the
-            // player to the pre-watermark file. Also drop the old durable URL:
-            // it can point at the unwatermarked MP4 while the new archive is pending.
+            // Keep the player's new local file until the parent refreshes.
             pendingLocalEditPreviousFile.current = serverVideoFile;
-            setDurableSrc(null);
-            setDurableFailed(false);
-            setVideoErrored(false);
-            setHasPlayed(false);
             setCurrentVideoUrl(serverUrl);
             setServerVideoFile(newServerFile);
             // Keep browser-side caption/hook/effect layers intact. The watermark
@@ -779,11 +719,6 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
         }
     };
 
-    // Browser-rendered previews (Remotion) live in a blob: URL that exists only
-    // in this tab, so they always win over the durable copy.
-    const playbackUrl = (durableSrc && !durableFailed && !String(currentVideoUrl || '').startsWith('blob:'))
-        ? durableSrc
-        : currentVideoUrl;
 
     const durationReadout = formatDuration(clip);
 
@@ -796,31 +731,16 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
                 without letterboxing the clip. */}
             <div className="w-full max-w-[calc(64vh*0.5625)] md:max-w-none mx-auto md:mx-0 md:w-[236px] bg-black relative shrink-0 aspect-[9/16] md:aspect-auto group/video">
                 <video
-                    key={playbackUrl}
+                    key={currentVideoUrl}
                     ref={videoRef}
-                    src={playbackUrl}
+                    src={currentVideoUrl}
                     controls
                     className="w-full h-full object-contain"
                     playsInline
                     onLoadedMetadata={(e) => {
                         if (e.target.videoWidth) setResolution(`${e.target.videoWidth}×${e.target.videoHeight}`);
                     }}
-                    onError={() => {
-                        // The durable copy is unreachable (signature expired after an
-                        // hour on an idle tab, object purged) → serve from the API for
-                        // the rest of this card's life.
-                        if (playbackUrl === durableSrc) {
-                            setDurableFailed(true);
-                            return;
-                        }
-                        // Local /videos/ file gone (e.g. cleaned up after a reload) →
-                        // fall back to the durable R2 copy for managed users. If the
-                        // durable URL hasn't loaded yet, the effect above retries.
-                        if (durable?.url && currentVideoUrl !== durable.url) setCurrentVideoUrl(durable.url);
-                        else setVideoErrored(true);
-                    }}
                     onPlay={() => {
-                        setHasPlayed(true);
                         const currentTime = videoRef.current ? videoRef.current.currentTime : 0;
                         onPlay && onPlay(clip.start + currentTime);
                     }}
@@ -1045,12 +965,6 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
                         onClick={(e) => {
                             e.preventDefault();
                             if (downloadState.status === 'preparing' || downloadState.status === 'downloading') return;
-                            // Free clips are watermarked — surface the upsell once
-                            // before the first download, then get out of the way.
-                            if (plan === 'free' && !watermarkNoticeDismissed(jobId)) {
-                                setShowWatermarkModal(true);
-                                return;
-                            }
                             downloadClip();
                         }}
                         disabled={downloadState.status === 'preparing' || downloadState.status === 'downloading'}
@@ -1248,15 +1162,6 @@ export default function ResultCard({ clip, index, jobId, durable, geminiApiKey, 
                 hasApiKey={!!elevenLabsKey}
             />
 
-            {showWatermarkModal && (
-                <WatermarkModal
-                    source="download"
-                    jobId={jobId}
-                    onUpgrade={onUpgrade}
-                    onClose={() => setShowWatermarkModal(false)}
-                    onContinue={downloadClip}
-                />
-            )}
 
         </div>
     );

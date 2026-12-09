@@ -1,49 +1,35 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useState, useRef } from 'react';
 import { Scan, Scissors, Activity, Radio, CheckCircle } from 'lucide-react';
-import { getApiUrl } from '../config';
-import { apiFetch } from '../lib/api';
+import { getApiUrl, getProcessingPreviewMedia } from '../config';
 
-const ProcessingAnimation = ({ media, isComplete, syncedTime, isSyncedPlaying, syncTrigger }) => {
+const ProcessingAnimation = ({ media, jobId, isComplete, syncedTime, isSyncedPlaying, syncTrigger }) => {
+  const isDesktop = typeof window.__TAURI__?.core?.invoke === 'function';
+  const preview = useMemo(
+    () => getProcessingPreviewMedia(media, jobId, isDesktop, isComplete),
+    [media, jobId, isDesktop, isComplete],
+  );
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [videoSrc, setVideoSrc] = useState(null);
   const [isYouTube, setIsYouTube] = useState(false);
   const videoRef = useRef(null);
   const iframeRef = useRef(null);
 
   useEffect(() => {
-    if (!media) return;
-
-    if (media.type === 'file') {
-      const url = URL.createObjectURL(media.payload);
-      setIsYouTube(false);
+    setPreviewFailed(false);
+    setIsYouTube(preview?.type === 'url');
+    if (preview?.type === 'file') {
+      const url = URL.createObjectURL(preview.payload);
       setVideoSrc(url);
       return () => URL.revokeObjectURL(url);
-    } else if (media.type === 'server') {
-      // Uploaded source served from the backend (survives a page reload).
-      // The payload is the plain /api/source/<job> path, because that is what
-      // gets persisted; the signed URL is minted here, at render, so a stored
-      // session never carries a token that has since expired. A <video> tag
-      // cannot send the bearer header itself, hence the round trip.
-      setIsYouTube(false);
-      let cancelled = false;
-      const jobId = media.payload.split('/').pop();
-      (async () => {
-        try {
-          const res = await apiFetch(`/api/source-url/${jobId}`);
-          const { url } = await res.json();
-          if (!cancelled && url) setVideoSrc(getApiUrl(url));
-        } catch (e) {
-          // Self-host, or a backend without the endpoint: the open path still
-          // works there, and losing the preview is worse than an unsigned URL.
-          if (!cancelled) setVideoSrc(getApiUrl(media.payload));
-        }
-      })();
-      return () => { cancelled = true; };
-    } else if (media.type === 'url') {
-      setIsYouTube(true);
-      const videoId = getYouTubeId(media.payload);
-      setVideoSrc(videoId);
     }
-  }, [media]);
+    if (preview?.type === 'server') {
+      setVideoSrc(getApiUrl(preview.payload));
+    } else if (preview?.type === 'url') {
+      setVideoSrc(getYouTubeId(preview.payload));
+    } else {
+      setVideoSrc(null);
+    }
+  }, [preview]);
 
   // Handle Sync Playback for Local Video
   useEffect(() => {
@@ -65,7 +51,7 @@ const ProcessingAnimation = ({ media, isComplete, syncedTime, isSyncedPlaying, s
         }
       }
     }
-  }, [syncedTime, isSyncedPlaying, isYouTube, isComplete, syncTrigger]);
+  }, [syncedTime, isSyncedPlaying, isYouTube, isComplete, syncTrigger, videoSrc]);
 
   // Handle Sync Playback for YouTube (Basic Iframe Control via PostMessage)
   useEffect(() => {
@@ -113,10 +99,11 @@ const ProcessingAnimation = ({ media, isComplete, syncedTime, isSyncedPlaying, s
             frameBorder="0"
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
           />
-        ) : videoSrc ? (
+        ) : videoSrc && !previewFailed ? (
           <video
             ref={videoRef}
             src={videoSrc}
+            onError={() => setPreviewFailed(true)}
             className="w-full h-full object-cover"
             autoPlay
             muted
@@ -124,8 +111,9 @@ const ProcessingAnimation = ({ media, isComplete, syncedTime, isSyncedPlaying, s
             playsInline
           />
         ) : (
-          <div className="w-full h-full flex items-center justify-center bg-paper">
-             <div className="w-16 h-16 border-4 border-paper3 border-t-muted rounded-full animate-spin"></div>
+          <div className="w-full h-full flex items-center justify-center bg-paper text-muted text-sm">
+            {isComplete ? 'Source preview unavailable. Your generated clips are still available.'
+              : <div className="w-16 h-16 border-4 border-paper3 border-t-muted rounded-full animate-spin" />}
           </div>
         )}
       </div>

@@ -52,7 +52,7 @@ if (-not (Test-Path (Join-Path $remotionDir "src\index.ts"))) {
 if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
 New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
 
-# Build the same bgutil script provider used by the Docker image. The Python
+# Build the bgutil HTTP companion for the managed downloader. The Python
 # plugin is installed into the managed runtime from requirements.txt; this
 # Node script and its production dependencies are shipped beside the app.
 Write-Host "Preparing pinned bgutil YouTube proof-of-origin token provider $bgutilVersion..."

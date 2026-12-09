@@ -8,7 +8,7 @@
     "test": "node --import tsx --test src/composition-metadata.test.ts",
     "build": "tsc",
     "start": "node dist/server.js",
-    "test:unit": "node --import tsx --test src/paths.test.ts src/auth.test.ts"
+    "test:unit": "node --import tsx --test src/paths.test.ts src/auth.test.ts src/render-jobs.test.ts"
   },
   "dependencies": {
     "@remotion/bundler": "4.0.447",

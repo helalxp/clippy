@@ -123,3 +123,13 @@ class TestTemplateSafety:
         # The pre-versioning URI still resolves for hosts that cached it.
         resp = _run(_req("resources/read", {"uri": mcp_ui.CLIP_PICKER_BASE}))
         assert "result" in resp
+
+def test_clip_picker_previews_without_retired_publishing_controls():
+    html = mcp_ui.clip_picker_html()
+    assert "createElement('video')" in html
+    assert "v.controls = true" in html
+    assert "openExternal" in html
+    assert "publish_clip" not in html
+    assert "Publish selected" not in html
+    assert "data-p=" not in html
+    assert "publish" not in mcp_ui.RESOURCES[0]["description"].lower()

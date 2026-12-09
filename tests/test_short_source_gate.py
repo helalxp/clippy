@@ -37,6 +37,12 @@ def dirs(tmp_path, monkeypatch):
     up_root.mkdir()
     monkeypatch.setattr(app_module, "OUTPUT_DIR", str(out_root))
     monkeypatch.setattr(app_module, "UPLOAD_DIR", str(up_root))
+
+    async def allow_test_url(url):
+        return url
+
+    # Separate URL-safety tests cover validation; this fixture tests stages after validation.
+    monkeypatch.setattr(app_module, "_validate_source_url", allow_test_url)
     return out_root, up_root
 
 

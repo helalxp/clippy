@@ -290,3 +290,16 @@ Capture one normal cold/warm startup and one representative raw-video generation
 ---
 
 **Current implementation status:** Decisions 1 and 2 are implemented on this branch and documented above. Decision 1 hides the three supervised Windows service consoles. Decision 2 applies configurable decoder/filter limits to the Python FFmpeg CLI paths and desktop-only video encoder limits to libx264. No clip-worker count, job concurrency, GPU admission, model, codec, preset, CRF, filtergraph, or clip-selection setting has been changed. CI, packaged Windows build/validation, and real performance/media-quality measurements remain pending.
+
+## 2026-12-08: local performance branch
+
+- Removed verified unused imports and the checked-in local Tauri build log. No runtime packages, user files, or intentionally deferred features were removed.
+- **Retry Gemini** is available for temporary clip-selection failures in the current desktop session. It reuses the same job, source, transcript, layout decisions, and template snapshot. It never re-downloads or re-transcribes a valid prepared source. If that source changed or is missing, the job cannot retry.
+- Permanent provider errors and valid responses with no usable clips do not offer Retry Gemini. Community Highlights keeps its separate generation flow. The retry is not a promise of persistence across app restarts, and no API key is stored in its checkpoint.
+- No startup speedup is claimed. Startup profiling and any changes to queue or worker limits are separate.
+
+### 2026-12-09: preserve a pending desktop update across tabs
+
+On installed v0.3.6, leaving Settings during download or after signature verification reset the updater and required a new download. Settings now keeps the updater mounted once visited; other Settings controls still unmount when hidden. This preserves Tauri's existing update handle for the current app session without changing signature verification, cancellation, or installation.
+
+A completed or reopened project can retain a media preview without active processing. The updater no longer treats that preview as work; live generation, editor work, and native/backend readiness gates still block installation.

@@ -126,36 +126,6 @@ class TestWalkBacks:
 class TestMediaGuard:
     """A free job's clean twins are not fetchable by stripping wm_ off the URL."""
 
-    def test_deliver_marks_only_jobs_the_pipeline_marked(self, tmp_path, monkeypatch):
-        """An old-scheme free job (mark burned into the canonical, no marker)
-        must not get a second mark on its next edit."""
-        app = pytest.importorskip("app")
-        monkeypatch.setattr(app, "OUTPUT_DIR", str(tmp_path))
-        monkeypatch.setattr(app, "BILLING_ENABLED", True)
-
-        class _U:
-            plan = "free"
-
-        async def _user(_request):
-            return _U()
-
-        monkeypatch.setattr(app, "_user_from_request", _user)
-        (tmp_path / "old").mkdir()
-        (tmp_path / "old" / "t_clip_1.mp4").write_bytes(b"burned")
-        assert asyncio.run(app._deliver(None, "old", "t_clip_1.mp4")) == "t_clip_1.mp4"
-
-        (tmp_path / "new").mkdir()
-        (tmp_path / "new" / "t_clip_1.mp4").write_bytes(b"clean")
-        watermarked.mark_job(str(tmp_path / "new"))
-        # main.py needs the ML stack; _deliver imports it lazily, so a stub
-        # module stands in for it here (CI installs none of it).
-        import sys
-        import types
-        monkeypatch.setitem(sys.modules, "main", types.SimpleNamespace(
-            mark_delivery=lambda path, marker=None: os.path.join(
-                os.path.dirname(path), "wm_" + os.path.basename(path))))
-        assert asyncio.run(app._deliver(None, "new", "t_clip_1.mp4")) == "wm_t_clip_1.mp4"
-
     def test_marked_job_refuses_clean_clips_only(self, tmp_path, monkeypatch):
         app = pytest.importorskip("app")
         monkeypatch.setattr(app, "OUTPUT_DIR", str(tmp_path))
@@ -176,72 +146,3 @@ class TestMediaGuard:
         (tmp_path / "job2").mkdir()
         assert app._media_guard("job2/t_clip_1.mp4")
         assert not app._media_guard("job2/t_metadata.json")
-
-
-class TestArchiveTwins:
-    def test_twins_of_a_marked_captioned_hook(self):
-        videos = pytest.importorskip("cloud.videos")
-        assert videos._twins_to_archive("wm_subtitled_3_hooked_2_t_clip_1.mp4", "t", 0) == [
-            "subtitled_3_hooked_2_t_clip_1.mp4", "hooked_2_t_clip_1.mp4"]
-
-    def test_the_canonical_is_the_callers_job(self):
-        videos = pytest.importorskip("cloud.videos")
-        # wm_ copy of the canonical itself: the twin IS the canonical, which
-        # archive_job uploads on its own branch.
-        assert videos._twins_to_archive("wm_t_clip_1.mp4", "t", 0) == []
-        # A clean captioned hook (paid plan): only the intermediate.
-        assert videos._twins_to_archive("subtitled_3_hooked_2_t_clip_1.mp4", "t", 0) == [
-            "hooked_2_t_clip_1.mp4"]
-        assert videos._twins_to_archive("t_clip_1.mp4", "t", 0) == []
-
-    def test_superseded_never_touches_master_or_original(self):
-        videos = pytest.importorskip("cloud.videos")
-        # An edit on a free job: the previous marked file and its clean twin go.
-        assert videos._superseded_names(
-            "wm_subtitled_1_t_clip_1.mp4", "wm_subtitled_0_t_clip_1.mp4",
-            "wm_subtitled_2_t_clip_1.mp4", "t", 0) == [
-            "wm_subtitled_1_t_clip_1.mp4", "subtitled_1_t_clip_1.mp4"]
-        # Back to the canonical (captions removed): the canonical survives.
-        assert videos._superseded_names(
-            "wm_t_clip_1.mp4", "wm_subtitled_0_t_clip_1.mp4",
-            "wm_subtitled_2_t_clip_1.mp4", "t", 0) == ["wm_t_clip_1.mp4"]
-        # The pristine original (and its twin) survive too.
-        assert videos._superseded_names(
-            "wm_subtitled_0_t_clip_1.mp4", "wm_subtitled_0_t_clip_1.mp4",
-            "wm_subtitled_2_t_clip_1.mp4", "t", 0) == []
-        assert videos._superseded_names(None, None, "x.mp4", "t", 0) == []
-
-
-class TestUnmarkedState:
-    def test_replaces_marked_names_and_reports_changes(self):
-        videos = pytest.importorskip("cloud.videos")
-        state = {"v": 1, "rights_attestation": {"acknowledged": True}, "clips": [
-            {"index": 0, "original_file": "wm_subtitled_1_t_clip_1.mp4",
-             "server_file": "wm_subtitled_9_t_clip_1.mp4", "active_layers": None},
-            {"index": 1, "original_file": "t_clip_2.mp4", "server_file": "t_clip_2.mp4"},
-        ]}
-        new_state, changes = videos.unmarked_clip_state(state)
-        assert changes == [(0, "wm_subtitled_9_t_clip_1.mp4", "subtitled_9_t_clip_1.mp4")]
-        assert new_state["clips"][0]["server_file"] == "subtitled_9_t_clip_1.mp4"
-        assert new_state["clips"][0]["original_file"] == "subtitled_1_t_clip_1.mp4"
-        assert new_state["clips"][1] == state["clips"][1]
-        assert new_state["rights_attestation"] == {"acknowledged": True}
-        # The input is not mutated.
-        assert state["clips"][0]["server_file"] == "wm_subtitled_9_t_clip_1.mp4"
-
-    def test_nothing_marked_nothing_changes(self):
-        videos = pytest.importorskip("cloud.videos")
-        assert videos.unmarked_clip_state(None) == ({"v": 1, "clips": []}, [])
-
-
-class TestBecameLive:
-    def test_only_the_free_to_paid_transition(self):
-        billing = pytest.importorskip("cloud.billing")
-        assert billing.became_live(None, "active")
-        assert billing.became_live(None, "trialing")
-        assert billing.became_live("canceled", "active")
-        assert billing.became_live("incomplete", "active")
-        assert not billing.became_live("active", "active")
-        assert not billing.became_live("trialing", "active")
-        assert not billing.became_live(None, "incomplete")
-        assert not billing.became_live("active", "canceled")

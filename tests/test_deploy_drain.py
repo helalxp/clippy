@@ -67,8 +67,7 @@ class TestHeartbeat:
 
 
 class TestResumeScan:
-    @pytest.mark.parametrize("billing", [False, True])
-    def test_resume_preserves_local_proxy_without_cloud_ledger(self, out, monkeypatch, billing):
+    def test_resume_preserves_local_proxy_without_cloud_ledger(self, out, monkeypatch):
         from types import SimpleNamespace
 
         _manifest(out, "j1")
@@ -83,7 +82,6 @@ class TestResumeScan:
             return original_import(name, globals, locals, fromlist, level)
 
         monkeypatch.setattr(builtins, "__import__", guarded_import)
-        monkeypatch.setattr(app_module, "BILLING_ENABLED", billing)
         monkeypatch.setenv("PROXY_URL", "http://proxy.example")
         app_module._resume_interrupted_jobs()
         assert calls == []
@@ -91,19 +89,18 @@ class TestResumeScan:
         assert job["status"] == "queued"
         assert job["env"].get("PROXY_URL") == "http://proxy.example"
 
-    def test_busy_elsewhere_is_skipped_but_reservation_kept(self, out):
+    def test_busy_elsewhere_is_skipped_and_manifest_is_kept(self, out):
         _manifest(out, "j1", instance="other", heartbeat=time.time())
-        keep = app_module._resume_interrupted_jobs()
+        app_module._resume_interrupted_jobs()
         assert "j1" not in app_module.jobs
-        assert keep == {"res-j1"}, "the other instance's job must not be refunded as an orphan"
+        assert app_module._read_manifest("j1")["attempts"] == 0
 
     def test_stale_and_never_started_are_resumed(self, out):
         _manifest(out, "stale", instance="other", heartbeat=time.time() - 600)
         _manifest(out, "queued")
-        keep = app_module._resume_interrupted_jobs()
+        app_module._resume_interrupted_jobs()
         assert app_module.jobs["stale"]["status"] == "queued"
         assert app_module.jobs["queued"]["status"] == "queued"
-        assert keep == {"res-stale", "res-queued"}
         assert app_module._read_manifest("stale")["attempts"] == 1
 
     def test_a_job_we_already_hold_is_not_enqueued_twice(self, out):
@@ -113,11 +110,10 @@ class TestResumeScan:
         assert app_module.job_queue.qsize() == 0
         assert app_module._read_manifest("j1")["attempts"] == 0
 
-    def test_poison_job_is_dropped_and_refundable(self, out):
+    def test_poison_job_is_dropped(self, out):
         _manifest(out, "bad", attempts=app_module.MAX_RESUME_ATTEMPTS)
-        keep = app_module._resume_interrupted_jobs()
+        app_module._resume_interrupted_jobs()
         assert "bad" not in app_module.jobs
-        assert keep == set()
         assert app_module._read_manifest("bad") is None
 
 

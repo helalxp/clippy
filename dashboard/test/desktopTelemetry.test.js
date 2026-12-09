@@ -13,7 +13,7 @@ test('authentication does not identify, track, or report attribution', () => {
   const auth = read('../src/contexts/AuthContext.jsx')
   assert.doesNotMatch(auth, /lib\/(analytics|attribution)|reportAttribution|resetAnalytics/)
   assert.doesNotMatch(auth, /\/api\/auth|\/api\/me|getToken|setToken|clearToken/)
-  assert.match(auth, /billingEnabled: false/)
+  assert.doesNotMatch(auth, /billingEnabled|loginWithPassword|requestMagicLink/)
   const api = read('../src/lib/api.js')
   assert.doesNotMatch(api, /getToken|Authorization.*Bearer/)
 })

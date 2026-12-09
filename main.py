@@ -9,23 +9,20 @@ import threading
 import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from scenedetect import open_video, SceneManager
-from scenedetect.detectors import ContentDetector
 from ultralytics import YOLO
-import torch
 import os
 import math
 import numpy as np
 from tqdm import tqdm
 import yt_dlp
 import mediapipe as mp
-# import whisper (replaced by faster_whisper inside function)
 from google import genai
 from google.genai import types as genai_types
 
 import frame_sampler
 import gpu_decode
 import gemini_worker
+import generation_retry
 import hook_grounding
 import layout_picker
 from platform_compat import resolve_cookies_write_path
@@ -34,7 +31,7 @@ from clip_selection import (build_transcript_windows, clip_count_targets,
                             clip_duration_bounds, dedupe_overlapping,
                             score_batches, shortlist_target,
                             snap_clip_to_words, trim_to_best)
-from ffmpeg_utils import (video_encode_args, audio_encode_args, cut_clip, QUALITY,
+from ffmpeg_utils import (video_encode_args, cut_clip, QUALITY,
                           QUALITY_FAST, METADATA_SCRUB)
 from ffmpeg_threads import encoder_thread_args, popen_ffmpeg, run_ffmpeg
 from dotenv import load_dotenv
@@ -44,7 +41,8 @@ import warnings
 warnings.filterwarnings("ignore", category=UserWarning, module='google.protobuf')
 
 # Load environment variables
-if os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower() not in ("1", "true", "yes"):
+_DESKTOP_MODE = os.environ.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in ("1", "true", "yes")
+if not _DESKTOP_MODE:
     load_dotenv()
 
 # --- Constants ---
@@ -851,7 +849,7 @@ def download_youtube_video(url, output_dir=".", on_audio=None):
     # signed links; refresh through the host's page so yt-dlp gets the file.
     import file_hosts
     url = file_hosts.resolve(url)
-    # Cloud mode rejects these at the probe; this is the self-host path.
+    # Reject YouTube pages that are not a single video before downloading.
     from yt_clients import NotASingleVideo, youtube_non_video_reason
     reason = youtube_non_video_reason(url)
     if reason:
@@ -1098,7 +1096,7 @@ def download_youtube_video(url, output_dir=".", on_audio=None):
     used_proxy = False
     # Every attempt, with its bytes and failure text: printed as PROXY_ROUTE=
     # below so app.py can keep a durable trail of WHY a job reached the paid
-    # proxy (the container log rotates within the hour; see cloud/proxy_ledger).
+    # proxy in the local diagnostic output.
     attempt_log = []
     for label, ea, fmt, proxy, cookies in attempts:
         # A 403 on the media fetch is usually transient: the googlevideo URL is
@@ -1678,7 +1676,7 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
     # Global tracker for single-person shots
     speaker_tracker = SpeakerTracker(cooldown_frames=30)
 
-    # Per-stage wall time (server-side diagnostics; hidden from cloud logs).
+    # Per-stage wall time for local diagnostics.
     stage_seconds = {'detect': 0.0, 'write': 0.0}
     loop_started = time.time()
 
@@ -1798,7 +1796,7 @@ def process_video_to_vertical(input_video, final_output_video, aspect_ratio=ASPE
 # of the pipeline that ran before the interruption, so the finished transcript
 # is left in the job directory and picked up by the re-run instead of
 # transcribing again. Same shape and same validation as --transcript.
-TRANSCRIPT_CHECKPOINT = ".transcript_checkpoint.json"
+TRANSCRIPT_CHECKPOINT = generation_retry.TRANSCRIPT_CHECKPOINT
 
 
 def _checkpoint_source_key(input_video, duration):
@@ -1810,14 +1808,23 @@ def _checkpoint_source_key(input_video, duration):
 
 
 def save_transcript_checkpoint(output_dir, transcript, input_video, duration):
-    """Best effort: a failure here must never fail the job."""
+    """Write a complete checkpoint before publishing it for a later retry."""
+    target = os.path.join(output_dir, TRANSCRIPT_CHECKPOINT)
+    temporary = target + ".tmp"
     try:
         payload = {"source": _checkpoint_source_key(input_video, duration),
                    "transcript": transcript}
-        with open(os.path.join(output_dir, TRANSCRIPT_CHECKPOINT), "w") as f:
+        with open(temporary, "w") as f:
             json.dump(payload, f)
+        os.replace(temporary, target)
+        return True
     except Exception as e:
         print(f"⚠️ Could not save transcript checkpoint: {e}")
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        return False
 
 
 def load_transcript_checkpoint(output_dir, input_video, duration):
@@ -2216,6 +2223,8 @@ def get_viral_clips(transcript_result, video_duration):
         print(f"🚫 {e}")
         raise
     except Exception as e:
+        if _DESKTOP_MODE and client is not None and gemini_worker.is_retryable_generation_error(e):
+            raise gemini_worker.TemporaryGenerationError("Gemini is temporarily unavailable.") from e
         print(f"❌ Gemini Error: {e}")
         return None
 
@@ -2269,6 +2278,8 @@ def get_visual_clips(video_path, video_duration, language="en"):
                 print("❌ Gemini could not process the video.")
                 return None
             if time.time() > deadline:
+                if _DESKTOP_MODE:
+                    raise TimeoutError("Gemini video processing timed out.")
                 print("❌ Gemini video processing timed out.")
                 return None
             time.sleep(2)
@@ -2318,6 +2329,8 @@ def get_visual_clips(video_path, video_duration, language="en"):
         print(f"🚫 {e}")
         raise
     except Exception as e:
+        if _DESKTOP_MODE and gemini_worker.is_retryable_generation_error(e):
+            raise gemini_worker.TemporaryGenerationError("Gemini is temporarily unavailable.") from e
         print(f"❌ Gemini vision error: {e}")
         return None
     finally:
@@ -2344,7 +2357,13 @@ if __name__ == '__main__':
                         help="Path to a precomputed transcript JSON (transcribe_media shape); skips transcription.")
     parser.add_argument('--template-id', type=str, help="Template snapshot stored inside the job output directory.")
 
+    parser.add_argument('--retry-gemini', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    retry_state = None
+    if args.retry_gemini:
+        retry_state = generation_retry.load(args.output, args.input) if args.output else None
+        if not retry_state or args.skip_analysis:
+            raise SystemExit("Gemini retry source or transcript is unavailable.")
     output_format = args.format
 
     script_start_time = time.time()
@@ -2373,7 +2392,11 @@ if __name__ == '__main__':
         return path
     
     # 1. Get Input Video
-    if args.url:
+    if retry_state:
+        output_dir = args.output
+        input_video, video_title = retry_state["source"], retry_state["title"]
+        print("Reusing the prepared source for Gemini retry.")
+    elif args.url:
         # For multi-clip runs, treat --output as an OUTPUT DIRECTORY (create it if needed).
         # For whole-video runs (--skip-analysis), --output can be a file path.
         if args.output and not args.skip_analysis:
@@ -2403,6 +2426,9 @@ if __name__ == '__main__':
                 early["transcript"] = t
                 if audio_duration and not speech_is_sparse(t, audio_duration):
                     early["clips"] = get_viral_clips(t, audio_duration)
+            except gemini_worker.TemporaryGenerationError:
+                # The normal stage can retry Gemini using the transcript already made.
+                early["clips"] = None
             except Exception as e:
                 print(f"   ℹ️ Early transcription skipped ({type(e).__name__}: {e}).")
                 early["transcript"] = early["clips"] = None
@@ -2449,9 +2475,9 @@ if __name__ == '__main__':
 
     # Quota-wall offer: only the first N minutes were paid for (see
     # cap_source_duration). Must run before anything reads the file.
-    if os.environ.get("MAX_SOURCE_MINUTES", "").strip():
+    if not retry_state and os.environ.get("MAX_SOURCE_MINUTES", "").strip():
         input_video = cap_source_duration(input_video, os.environ["MAX_SOURCE_MINUTES"])
-    elif os.environ.get("SOURCE_CAP_MINUTES", "").strip():
+    elif not retry_state and os.environ.get("SOURCE_CAP_MINUTES", "").strip():
         # Whole-video metered job: never process more than was reserved.
         def _stamp(path):
             try:
@@ -2470,7 +2496,11 @@ if __name__ == '__main__':
     # instead of one per clip, and the answer is a property of the material
     # ("this is a screencast"), which does not change between its own clips.
     # It runs before any render so the modules are switched on in time.
-    if layout_picker.ENABLED:
+    layout_choice = retry_state["layout"] if retry_state else None
+    if retry_state:
+        if layout_choice and not layout_picker.SHADOW:
+            layout_picker.apply(layout_choice)
+    elif layout_picker.ENABLED:
         try:
             _cap = cv2.VideoCapture(input_video)
             _fps = _cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -2485,15 +2515,15 @@ if __name__ == '__main__':
             if _w and _h and source_already_fits(_w, _h, ASPECT_RATIO):
                 print(f"   ↕️  Source is {_w}x{_h} — already vertical, no layout to pick.")
             else:
-                layout_picker.pick_and_apply(input_video, _duration)
+                layout_choice = layout_picker.pick_and_apply(input_video, _duration)
         except Exception as e:
             print(f"⚠️ Layout choice skipped ({e}) — using the default layout.")
 
     # Subtitles already burned into the source: trim them off each cut clip so
     # our captions are the only text layer (burned_subtitles.py). Only when we
     # caption at all, and never on a vertical source, which is passed through.
-    source_subtitle_band = None
-    if (not args.skip_analysis
+    source_subtitle_band = retry_state["subtitle_band"] if retry_state else None
+    if (not retry_state and not args.skip_analysis
             and os.environ.get("AUTO_CAPTIONS", "1").strip() != "0"):
         try:
             import burned_subtitles
@@ -2533,7 +2563,13 @@ if __name__ == '__main__':
         # Module handover (issue #68): another module already transcribed this
         # exact source with the same backend, so reuse its output. Any problem
         # with the file falls back to transcribing normally rather than failing.
-        if args.transcript:
+        if retry_state:
+            if retry_state["transcript"]:
+                transcript = load_transcript_checkpoint(output_dir, input_video, duration)
+                if transcript is None:
+                    raise SystemExit("Gemini retry transcript is invalid; no work was repeated.")
+                print("Reusing the transcript for Gemini retry.")
+        elif args.transcript:
             try:
                 with open(args.transcript, 'r') as f:
                     transcript = json.load(f)
@@ -2556,12 +2592,12 @@ if __name__ == '__main__':
                     print(f"♻️ Using the transcript made while the video downloaded "
                           f"({len(transcript['segments'])} segments).")
                     save_transcript_checkpoint(output_dir, transcript, input_video, duration)
-        if transcript is None:
+        if transcript is None and not retry_state:
             transcript = load_transcript_checkpoint(output_dir, input_video, duration)
             if transcript is not None:
                 print(f"♻️ Reusing the transcript from the interrupted run "
                       f"({len(transcript['segments'])} segments) — skipping transcription.")
-        if transcript is None:
+        if transcript is None and not retry_state:
             try:
                 transcript = transcribe_video(input_video)
                 save_transcript_checkpoint(output_dir, transcript, input_video, duration)
@@ -2582,11 +2618,25 @@ if __name__ == '__main__':
                 and transcript is early_state["transcript"]):
             print("♻️ Using the clips Gemini picked while the video downloaded.")
             clips_data = early_clips
-        elif transcript is not None:
-            clips_data = get_viral_clips(transcript, duration)
         else:
-            clips_data = get_visual_clips(input_video, duration)
+            try:
+                clips_data = (get_viral_clips(transcript, duration) if transcript is not None
+                              else get_visual_clips(input_video, duration))
+            except gemini_worker.TemporaryGenerationError:
+                generation_retry.clear(output_dir)
+                try:
+                    if transcript is not None and not save_transcript_checkpoint(
+                            output_dir, transcript, input_video, duration):
+                        raise OSError("could not save transcript")
+                    generation_retry.save(output_dir, input_video, video_title, transcript,
+                                          layout_choice, source_subtitle_band)
+                except OSError as error:
+                    print(f"Gemini is temporarily unavailable; prepared retry could not be saved ({error}).")
+                    raise SystemExit(1) from None
+                print("❌ Gemini is temporarily unavailable. Retry Gemini to keep your prepared video.")
+                raise SystemExit(generation_retry.EXIT_CODE)
 
+        generation_retry.clear(output_dir)
         if not clips_data or 'shorts' not in clips_data:
             # Deliberately fail instead of reframing the whole video: that path
             # wrote no metadata.json, so app.py marked the job failed anyway

@@ -34,9 +34,7 @@ def _configure(monkeypatch, tmp_path):
     store = AnalysisJobStore(tmp_path / "persistent-template-analysis")
     monkeypatch.setattr(app_module, "_template_analysis_store", lambda: store)
     monkeypatch.setattr(app_module, "_assert_data_storage_available", lambda: None)
-    monkeypatch.setattr(app_module, "_reference_templates_local_only", lambda: None)
     monkeypatch.setattr(app_module, "MAX_FILE_SIZE_MB", 1)
-    monkeypatch.setattr(app_module, "BILLING_ENABLED", False)
     return store
 
 
@@ -72,7 +70,6 @@ def test_local_template_library_failure_returns_diagnostic_and_logs_traceback(
     monkeypatch, caplog
 ):
     monkeypatch.setattr(app_module, "_assert_data_storage_available", lambda: None)
-    monkeypatch.setattr(app_module, "_reference_templates_local_only", lambda: None)
 
     def missing_package():
         raise ModuleNotFoundError("template_system")
@@ -96,7 +93,6 @@ def test_template_analysis_list_failure_returns_diagnostic_and_logs_traceback(
     monkeypatch, caplog
 ):
     monkeypatch.setattr(app_module, "_assert_data_storage_available", lambda: None)
-    monkeypatch.setattr(app_module, "_reference_templates_local_only", lambda: None)
 
     def missing_package():
         raise ModuleNotFoundError("template_system")
@@ -483,3 +479,45 @@ def test_delete_saved_template_rejects_unsafe_or_stale_requests(
     with pytest.raises(HTTPException) as rejected:
         asyncio.run(app_module.delete_template_system_document("tpl_0123456789", revision=2))
     assert rejected.value.status_code == status_code
+
+def test_update_reference_template_persists_utc_timestamp(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+
+    monkeypatch.setenv("REFERENCE_TEMPLATES_DIR", str(tmp_path))
+    template_id = "ref_" + "a" * 32
+    app_module.reference_templates.save({
+        "id": template_id, "name": "Before", "version": 1,
+        "reference": {"video": "reference.mp4"},
+        "updated_at": "2000-01-01T00:00:00+00:00",
+    })
+
+    asyncio.run(app_module.update_reference_template(
+        template_id, app_module.ReferenceTemplateUpdate(name="After"),
+    ))
+
+    saved = app_module.reference_templates.get(template_id)
+    assert saved["name"] == "After"
+    assert saved["version"] == 2
+    assert saved["updated_at"] != "2000-01-01T00:00:00+00:00"
+    assert datetime.fromisoformat(saved["updated_at"]).utcoffset() == timedelta(0)
+
+
+def test_unexpected_analysis_failure_persists_completion(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from template_system import jobs
+
+    store = _configure(monkeypatch, tmp_path)
+    staged = store.new_upload_path(".mp4")
+    staged.write_bytes(b"reference-video")
+    job = store.create(staged, original_filename="reference.mp4")
+
+    def fail_analysis(*args, **kwargs):
+        raise RuntimeError("unexpected analysis failure")
+
+    monkeypatch.setattr(jobs, "execute_reference_analysis_job", fail_analysis)
+    asyncio.run(app_module._run_template_analysis_job(job["id"]))
+
+    failed = store.get(job["id"])
+    assert failed["status"] == "failed"
+    assert failed["stage"] == "failed"
+    assert datetime.fromisoformat(failed["completed_at"]).utcoffset() == timedelta(0)

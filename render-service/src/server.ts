@@ -6,22 +6,7 @@ import { initBundle } from "./bundle.js";
 import { executeRender } from "./render-worker.js";
 import { ensureOutputDirectory, resolveListenHost, resolveOutputDirectory, resolveRendererPublicUrl, resolveRendererVideoUrl } from "./paths.js";
 
-// --- Render status types ---
-
-export type RenderStatus = "queued" | "rendering" | "done" | "error";
-
-export interface RenderJob {
-  renderId: string;
-  jobId: string;
-  clipIndex: number;
-  status: RenderStatus;
-  progress: number;
-  outputUrl?: string;
-  error?: string;
-}
-
-// In-memory render job map
-export const renderJobs = new Map<string, RenderJob>();
+import { completeRenderJob, getRenderJob, renderJobs, type RenderJob } from "./render-jobs.js";
 
 // --- Request validation schema ---
 
@@ -115,9 +100,6 @@ app.post("/render", (req, res) => {
     });
     return;
   }
-  if (resolvedVideoUrl !== props.videoUrl) {
-    // Do not log resolved URLs: desktop media URLs carry a short-lived session token.
-  }
 
   const renderId = uuidv4();
   const job: RenderJob = {
@@ -154,6 +136,7 @@ app.post("/render", (req, res) => {
       existingJob.status = "error";
       existingJob.error =
         err instanceof Error ? err.message : "Unknown error";
+      completeRenderJob(existingJob);
     }
   });
 
@@ -163,7 +146,7 @@ app.post("/render", (req, res) => {
 // Get render status
 app.get("/render/:renderId", (req, res) => {
   const { renderId } = req.params;
-  const job = renderJobs.get(renderId);
+  const job = getRenderJob(renderId);
 
   if (!job) {
     res.status(404).json({ error: "Render not found" });

@@ -50,7 +50,6 @@ Describe "Assembled Clippy application payload contract" {
         foreach ($script in @('setup-runtime.ps1', 'smoke-test-runtime.ps1')) {
             $source = Get-Content (Join-Path $PSScriptRoot "../$script") -Raw
             $source | Should -Match "(?m)^\s*\`$env:CLIPPY_DESKTOP_MODE\s*=\s*'1'"
-            $source | Should -Match "(?m)^\s*\`$env:BILLING_ENABLED\s*=\s*'0'"
         }
     }
 

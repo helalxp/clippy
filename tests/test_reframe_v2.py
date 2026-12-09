@@ -272,3 +272,22 @@ class TestVerticalSource:
             graph = general_filtergraph(1080, 1920, orig_w=1080, orig_h=orig_h)
             h = int(graph.split("[fga]scale=-2:")[1].split(",")[0])
             assert h % 2 == 0, (orig_h, h)
+
+
+def test_later_webcam_verification_error_keeps_confirmed_group(monkeypatch):
+    import reframe_v2
+    first = (0, 0, 300, 200)
+    second = (1500, 800, 300, 200)
+    monkeypatch.setattr(reframe_v2.camera_inset, "detect",
+                        lambda _path, **kw: first if kw["start_frame"] == 0 else second)
+    monkeypatch.setattr(reframe_v2.camera_inset, "present_in_scene", lambda *_: True)
+    def verify(_path, box, **_kw):
+        if box == second:
+            raise RuntimeError("camera verifier unavailable")
+        return True
+    monkeypatch.setattr(reframe_v2.camera_inset, "confirm_webcam", verify)
+    strategies, diagnostics = ["WIDE", "WIDE"], {}
+    result = reframe_v2.reference_inset_scenes("clip.mp4", [(0, 80), (80, 130)], strategies, diagnostics)
+    assert result == {0: first}
+    assert strategies == ["INSET", "WIDE"]
+    assert [scene["outcome"] for scene in diagnostics["scenes"]] == ["present", "verification_unavailable"]

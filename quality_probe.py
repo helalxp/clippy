@@ -84,7 +84,7 @@ def main() -> int:
             'retries': 2,
             'cachedir': False,
             # A watch?v=X&list=... link is the one video; without this
-            # yt-dlp walks the whole list (see cloud/metering.py).
+            # yt-dlp tries each configured client in order.
             'noplaylist': True,
         }
         if os.environ.get('CLIPPY_NODE_EXE'):

@@ -15,7 +15,7 @@ import websockets
 from .credentials import CredentialStoreError, WindowsCredentialStore
 from .models import ChatMessage, ChatProvider, StreamReference
 from .token_manager import ProviderTokenError, ensure_access_token
-from .urls import StreamUrlError, parse_stream_url
+from .urls import parse_stream_url
 from .diagnostics import log_event
 
 YOUTUBE_API = "https://www.googleapis.com/youtube/v3"

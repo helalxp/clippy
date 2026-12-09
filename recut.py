@@ -17,7 +17,6 @@ Two render paths:
   with the same engine the pipeline used.
 """
 
-import json
 import os
 import shutil
 import subprocess

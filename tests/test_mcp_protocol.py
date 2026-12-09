@@ -75,7 +75,8 @@ class TestTools:
             for key in ("readOnlyHint", "destructiveHint", "openWorldHint"):
                 assert isinstance(hints[key], bool), (tool["name"], key)
         by_name = {t["name"]: t["annotations"] for t in TOOLS}
-        assert by_name["publish_clip"]["openWorldHint"] is True
+        assert "publish_clip" not in by_name
+        assert by_name["process_video"]["openWorldHint"] is True
         assert by_name["get_quota"]["readOnlyHint"] is True
 
     def test_call_wraps_result_as_text_and_structured(self):

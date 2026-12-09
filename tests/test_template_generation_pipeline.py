@@ -18,14 +18,16 @@ from template_system.storage import LocalTemplateStorage
     or any(importlib.util.find_spec(name) is None for name in ('cv2', 'ultralytics', 'mediapipe', 'scenedetect')),
     reason='The packaged generation runtime and FFmpeg are required',
 )
-def test_generation_worker_applies_selected_template_to_generated_clip(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source_mode", ["normal", "retry-file", "retry-url"])
+def test_generation_worker_applies_selected_template_to_generated_clip(tmp_path, monkeypatch, source_mode):
     root = Path(__file__).resolve().parents[1]
-    source = tmp_path / 'source.mp4'
+    retry_provider = source_mode != 'normal'
+    output = tmp_path / 'job'
+    output.mkdir()
+    source = (output if source_mode == 'retry-url' else tmp_path) / 'source.mp4'
     subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
                     'testsrc2=size=320x240:rate=24:duration=4', '-c:v', 'libx264',
                     '-pix_fmt', 'yuv420p', str(source)], check=True)
-    output = tmp_path / 'job'
-    output.mkdir()
     template = TemplateDocument(id='tpl_pipeline001', name='Yellow captions',
         recipe=TemplateRecipe.model_validate({'canvas': {'width': 320, 'height': 240, 'fps': 24},
             'captions': {'enabled': True, 'font_color': '#FFFF00'},
@@ -54,17 +56,41 @@ def print_after_metadata(*args, **kwargs):
             assert json.load(handle)["shorts"][0]["template_application"]["template_id"] == "tpl_pipeline001"
     return real_print(*args, **kwargs)
 builtins.print = print_after_metadata
-sys.argv = [os.path.join(root, "main.py"), "-i", source, "-o", output,
-            "--format", "horizontal", "--transcript", transcript, "--template-id", "tpl_pipeline001"]
+sys.argv = [os.path.join(root, "main.py"), "-o", output,
+            "--format", "horizontal", "--template-id", "tpl_pipeline001"]
+if os.environ.get("TEST_SOURCE_URL"):
+    sys.argv.extend(["--url", "https://example.com/video", "--keep-original"])
+else:
+    sys.argv.extend(["-i", source])
+if os.environ.get("TEST_RETRY_GEMINI"):
+    sys.argv.append("--retry-gemini")
+else:
+    sys.argv.extend(["--transcript", transcript])
+
+def fail_gemini(*args):
+    from gemini_worker import TemporaryGenerationError
+    raise TemporaryGenerationError("mocked Gemini outage")
+
+def forbid_transcribing(*args):
+    raise AssertionError("Retry must reuse existing transcript")
+
+def pretend_download(*args, **kwargs):
+    assert not os.environ.get("TEST_RETRY_GEMINI"), "Retry must not download again"
+    return source, "source"
 target_line = next(i for i, line in enumerate(open(os.path.join(root, "main.py"), encoding="utf-8"), 1)
                    if "args = parser.parse_args()" in line)
 def trace(frame, event, arg):
     if event == "line" and frame.f_code.co_filename.endswith("main.py") and "args" not in frame.f_globals:
         if frame.f_lineno == target_line:
             frame.f_globals["speech_is_sparse"] = lambda *args: False
-            frame.f_globals["get_viral_clips"] = lambda *args: {"shorts": [
-                {"start": 0.5, "end": 2.5, "viral_hook_text": "New clip hook",
-                 "video_title_for_youtube_short": "Generated"}]}
+            frame.f_globals["transcribe_video"] = forbid_transcribing
+            frame.f_globals["download_youtube_video"] = pretend_download
+            if os.environ.get("TEST_GEMINI_UNAVAILABLE"):
+                frame.f_globals["get_viral_clips"] = fail_gemini
+            else:
+                frame.f_globals["get_viral_clips"] = lambda *args: {"shorts": [
+                    {"start": 0.5, "end": 2.5, "viral_hook_text": "New clip hook",
+                     "video_title_for_youtube_short": "Generated"}]}
             sys.settrace(None)
     return trace
 sys.settrace(trace)
@@ -72,10 +98,25 @@ runpy.run_path(os.path.join(root, "main.py"), run_name="__main__")
 ''', encoding='utf-8')
     env = {**os.environ, 'CLIPPY_DESKTOP_MODE': '1', 'AUTO_LAYOUT': '0', 'AUTO_CAPTIONS': '0',
            'CLIP_WORKERS': '1', 'YOLO_CONFIG_DIR': str(tmp_path / 'ultralytics')}
-    result = subprocess.run([sys.executable, str(wrapper), str(root), str(source), str(output),
-                             str(transcript_path)], capture_output=True, text=True, encoding='utf-8',
-                            errors='replace', env=env, timeout=180)
+    cmd = [sys.executable, str(wrapper), str(root), str(source), str(output), str(transcript_path)]
+    run_options = dict(capture_output=True, text=True, encoding='utf-8',
+                       errors='replace', timeout=180)
+    if source_mode == 'retry-url':
+        env['TEST_SOURCE_URL'] = '1'
+    if retry_provider:
+        from generation_retry import EXIT_CODE
+        failed = subprocess.run(cmd, env={**env, 'TEST_GEMINI_UNAVAILABLE': '1'}, **run_options)
+        assert failed.returncode == EXIT_CODE, failed.stdout + failed.stderr
+        assert not list(output.glob('*_metadata.json'))
+        assert (output / '.transcript_checkpoint.json').exists()
+        transcript_path.unlink()  # the retry must use its own saved transcript
+        env['TEST_RETRY_GEMINI'] = '1'
+    result = subprocess.run(cmd, env=env, **run_options)
     assert result.returncode == 0, result.stdout + result.stderr
+    if retry_provider:
+        assert "Reusing the prepared source for Gemini retry." in result.stdout
+        assert "Reusing the transcript for Gemini retry." in result.stdout
+        assert not (output / '.gemini-clip-retry.json').exists()
     metadata = json.loads((output / 'source_metadata.json').read_text())
     clip = metadata['shorts'][0]
     assert clip['template_application']['template_id'] == template.id

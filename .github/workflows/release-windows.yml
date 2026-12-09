@@ -23,9 +23,8 @@ jobs:
           python-version: "3.12.10"
       - name: Install backend test dependencies
         run: >
-          pip install pytest pillow httpx pydantic sqlalchemy greenlet numpy
-          opencv-python-headless python-dotenv google-genai fastapi boto3
-          PyJWT email-validator python-multipart
+          pip install pytest pillow httpx pydantic numpy
+          opencv-python-headless python-dotenv google-genai fastapi python-multipart
       - name: Run backend tests
         run: pytest tests/ -v
       - name: Validate shared Community Highlights OAuth client IDs

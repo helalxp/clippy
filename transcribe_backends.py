@@ -131,8 +131,7 @@ _NULL_GATE = _NullGate()
 class _TranscribeProgress:
     """Emits '🎙️ Transcribing… NN% (Xs)' lines at 25% steps.
 
-    These are the only transcription lines cloud users see (log_view keeps
-    them), so they must stay free of technical detail.
+    The local job log uses these lines to identify the transcription stage.
     """
 
     def __init__(self, total_seconds):
