@@ -2127,6 +2127,10 @@ _LIBRARY_MEDIA_PATH_RE = re.compile(
     r"^/api/library/projects/[0-9a-f-]{36}/(?:thumbnail|clips/[0-9a-f-]+/(?:thumbnail|video))$",
     re.IGNORECASE,
 )
+_JOB_SOURCE_MEDIA_PATH_RE = re.compile(
+    r"/api/source/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
 _TEMPLATE_ANALYSIS_EVIDENCE_PATH_RE = re.compile(
     r"^/api/template-analysis/jobs/tjob_[a-f0-9]{32}/evidence/reference_frame_[0-9]{3}$"
 )
@@ -2188,7 +2192,7 @@ async def require_desktop_api_token(request: Request, call_next):
 
     supplied = request.headers.get("X-Clippy-Token", "")
     # Native <video>/<img> requests cannot attach custom headers. Permit the
-    # session token in the query string only for exact read-only Library media routes.
+    # session token in the query string only for the read-only media routes below.
     media_paths = ("/videos/", "/thumbnails/", "/reference-templates-media/")
     library_media = _LIBRARY_MEDIA_PATH_RE.fullmatch(request.url.path) is not None
     template_evidence_media = _TEMPLATE_ANALYSIS_EVIDENCE_PATH_RE.fullmatch(request.url.path) is not None
@@ -2198,6 +2202,7 @@ async def require_desktop_api_token(request: Request, call_next):
         or library_media
         or template_evidence_media
         or template_source_media
+        or _JOB_SOURCE_MEDIA_PATH_RE.fullmatch(path) is not None
     ):
         supplied = request.query_params.get("token", "")
     if not _DESKTOP_API_TOKEN or not supplied or not hmac.compare_digest(supplied, _DESKTOP_API_TOKEN):
@@ -4463,7 +4468,7 @@ async def get_source_url(job_id: str):
     return {"url": _signed_source_url(job_id)}
 
 
-@app.get("/api/source/{job_id}")
+@app.api_route("/api/source/{job_id}", methods=["GET", "HEAD"])
 async def get_source_video(job_id: str, request: Request,
                            exp: int = 0, sig: str = ""):
     """Stream the retained original for the live-analysis and editor previews."""

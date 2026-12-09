@@ -163,3 +163,25 @@ class TestSourceUrlNeverMintsBlind:
         r = _get("/api/source-url/nobody-home")
         assert r.status_code == 200
         assert r.json()["url"] == "/api/source/nobody-home"
+
+
+def test_desktop_native_player_can_seek_the_retained_url_source(job, monkeypatch):
+    job_id = "8c7285bd-029c-4fea-b181-bb099a6d5fe8"
+    job = job.rename(job.parent / job_id)
+    monkeypatch.setattr(app_module, "_DESKTOP_API_TOKEN", "preview-test-token")
+
+    async def check():
+        transport = httpx.ASGITransport(app=app_module.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            path = f"/api/source/{job_id}"
+            assert (await client.get(path)).status_code == 401
+            assert (await client.get(f"{path}?token=wrong")).status_code == 401
+            assert (await client.get(f"/api/source-url/{job_id}?token=preview-test-token")).status_code == 401
+            response = await client.get(f"{path}?token=preview-test-token", headers={"Range": "bytes=0-2"})
+            assert response.status_code == 206
+            assert response.content == b"not"
+            assert (await client.head(f"{path}?token=preview-test-token")).status_code == 200
+            (job / "source.mp4").unlink()
+            assert (await client.get(f"{path}?token=preview-test-token")).status_code == 404
+
+    asyncio.run(check())

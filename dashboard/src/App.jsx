@@ -1356,6 +1356,7 @@ function App() {
                 {processingMedia && (
                   <ProcessingAnimation
                     media={processingMedia}
+                    jobId={jobId}
                     isComplete={status === 'complete'}
                     syncedTime={syncedTime}
                     isSyncedPlaying={isSyncedPlaying}
