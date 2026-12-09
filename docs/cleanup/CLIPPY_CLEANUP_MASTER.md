@@ -206,3 +206,9 @@ Baseline: `4d4894c` on the local performance branch. Inventory: 563 tracked file
 - Removed the defunct Publish control from the standalone MCP clip preview; playback and resource compatibility are unchanged.
 - Removed confirmed unused imports. Kept the template interpretation class that is still re-exported publicly.
 - New local jobs omit empty retired billing fields; the older job format can still be read. No hosted billing package, external account backend, or stale hosted MCP URL is used. Defensive filtering of inherited credentials remains intentional.
+
+### Template regression and final hosted leftovers
+
+- Restored the shared UTC import used by saved-reference edits and the analysis worker failure handler. Regression tests cover both persisted timestamps.
+- Removed the unused hosted Nginx config, orphan-refund bookkeeping, dead metering locals and confirmed unused imports. No supported desktop build referenced the Nginx config.
+- Older manifests still resume with their saved cuts and source limits, and retired credential filtering stays in place. Kept the legacy zero-valued EDL field for client compatibility.

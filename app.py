@@ -23,7 +23,7 @@ import functools
 import asyncio
 import signal
 import socket
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from dotenv import load_dotenv
 from typing import Any, Dict, Optional, List
@@ -1130,9 +1130,9 @@ def _install_drain_signal_handler():
         print(f"⚠️ Drain-on-SIGTERM unavailable ({e}); jobs will resume on restart instead.")
 
 
-def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, watermark,
+def _write_resume_manifest(job_id, cmd, priority, user_id, watermark,
                            webhook_url=None, webhook_secret=None, base_url=None,
-                           partial=None, source_cap_minutes=None, skip_statics=False,
+                           partial=None, skip_statics=False,
                            via_api_key=False, community_candidate_id=None, whisper_gpu=None):
     try:
         path = os.path.join(OUTPUT_DIR, job_id, _RESUME_FILE)
@@ -1140,7 +1140,6 @@ def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, water
             json.dump({
                 "cmd": cmd, "priority": priority,
                 "user_id": None if user_id is None else str(user_id),
-                **({"reservation_id": reservation_id} if reservation_id is not None else {}),
                 "watermark": bool(watermark), "attempts": 0,
                 # The caller's webhook must survive a redeploy: a pipeline that
                 # relies on the callback would otherwise hang forever on a job
@@ -1150,11 +1149,7 @@ def _write_resume_manifest(job_id, cmd, priority, user_id, reservation_id, water
                 "webhook_url": webhook_url,
                 "webhook_secret": webhook_secret,
                 "base_url": base_url,
-                # A resumed job downloads the source again, so the cut must
-                # travel with it: only these minutes were reserved.
                 "partial": partial,
-                # Same reason for the whole-video jobs' safety cap.
-                "source_cap_minutes": source_cap_minutes,
                 # The probe's "statics bot-checked for this video" verdict.
                 "skip_statics": bool(skip_statics),
                 **({"via_api_key": True} if via_api_key else {}),
@@ -1178,7 +1173,7 @@ def _clear_resume_manifest(job_id):
         print(f"⚠️ Could not clear resume manifest for {job_id}: {e}")
 
 
-def _resume_interrupted_jobs() -> set:
+def _resume_interrupted_jobs() -> None:
     """Re-enqueue jobs that were mid-processing when the server last stopped.
 
     Runs after _recover_jobs_from_disk: a job whose clips already finished has a
@@ -1187,18 +1182,11 @@ def _resume_interrupted_jobs() -> set:
     (_resume_scan): a manifest another instance is heartbeating is left alone
     until that heartbeat goes stale, and a job this instance already holds is
     never enqueued twice.
-
-    Returns the set of reservation ids for every manifest still on disk —
-    resumed here or alive on the other instance — so the caller can keep them
-    out of the orphaned-reservation refund. Does NO DB work — the DB engine
-    isn't up yet at this point in startup. A poison job (too many attempts) is
-    simply not resumed; its reservation is then refunded as a normal orphan.
     """
-    keep_reservations: set = set()
     try:
         entries = os.listdir(OUTPUT_DIR)
     except FileNotFoundError:
-        return keep_reservations
+        return
     resumed = 0
     for job_id in entries:
         job_path = os.path.join(OUTPUT_DIR, job_id)
@@ -1215,8 +1203,6 @@ def _resume_interrupted_jobs() -> set:
             print(f"⚠️ Bad resume manifest for {job_id}: {e}")
             continue
 
-        if m.get("reservation_id"):
-            keep_reservations.add(str(m["reservation_id"]))
         if job_id in jobs:
             continue  # already ours (queued, running or recovered)
         if _manifest_busy_elsewhere(m):
@@ -1224,14 +1210,9 @@ def _resume_interrupted_jobs() -> set:
 
         attempts = int(m.get("attempts", 0)) + 1
         user_id = m.get("user_id")
-        reservation_id = m.get("reservation_id")
         if attempts > MAX_RESUME_ATTEMPTS:
-            # Poison job: don't resume. Leaving its reservation out of the keep
-            # set lets the orphan sweep refund it, and the user can retry by hand.
             print(f"🛑 Job {job_id} exceeded {MAX_RESUME_ATTEMPTS} resume attempts — giving up.")
             _clear_resume_manifest(job_id)
-            if reservation_id:
-                keep_reservations.discard(str(reservation_id))  # let the sweep refund it
             continue
 
         # Rebuild the environment without storing secrets in the manifest.
@@ -1270,7 +1251,6 @@ def _resume_interrupted_jobs() -> set:
             'env': env,
             'output_dir': job_path,
             'user_id': None if user_id is None else user_id,
-            'reservation_id': reservation_id,
             'watermark': bool(m.get("watermark")),
             'partial': partial or None,
             'webhook_url': m.get("webhook_url"),
@@ -1283,7 +1263,6 @@ def _resume_interrupted_jobs() -> set:
         resumed += 1
     if resumed:
         print(f"♻️  Re-enqueued {resumed} interrupted job(s) after restart.")
-    return keep_reservations
 
 
 def _mark_community_library_project_failed(job_id: str, candidate_id: str | None = None) -> None:
@@ -2076,8 +2055,7 @@ async def lifespan(app: FastAPI):
     _recover_jobs_from_disk()
     # Resume local reference-analysis jobs interrupted by a desktop restart.
     _resume_template_analysis_jobs()
-    # Re-enqueue jobs that were mid-processing when we stopped (redeploy). Their
-    # reservations must survive the orphan sweep so the resumed run can settle them.
+    # Re-enqueue jobs interrupted by a restart.
     _resume_interrupted_jobs()
     _reconcile_community_candidate_generations()
     active_library_jobs = {
@@ -2318,7 +2296,6 @@ app.add_middleware(
 
 # Serve only explicitly allowed local media files.
 from guarded_static import GuardedStaticFiles
-import media_auth
 app.mount("/videos", GuardedStaticFiles(
     directory=OUTPUT_DIR,
     guard=_media_guard), name="videos")
@@ -3786,7 +3763,6 @@ async def process_endpoint(
     community_candidate_id: Optional[str] = Form(None),
     captions: Optional[str] = Form(None),
     upload_id: Optional[str] = Form(None),
-    max_minutes: Optional[str] = Form(None),
     caption_spec: Optional[str] = Form(None),
     hook_spec: Optional[str] = Form(None),
     template_id: Optional[str] = Form(None),
@@ -3794,9 +3770,6 @@ async def process_endpoint(
 ):
     _assert_data_storage_available()
     ack_flag = str(acknowledged).lower() in ("1", "true", "yes")
-    # May be lowered by the paid-proxy budget check in the metering block
-    # below; self-host never runs that block, so it must default here.
-    paid_allowed = True
     force_low = str(force_low_quality).lower() in ("1", "true", "yes")
 
     # Handle JSON body manually for URL payload
@@ -3824,7 +3797,6 @@ async def process_endpoint(
         community_candidate_id = body.get("community_candidate_id")
         captions = body.get("captions")
         upload_id = body.get("upload_id")
-        max_minutes = body.get("max_minutes")
         caption_spec = body.get("caption_spec")
         hook_spec = body.get("hook_spec")
         template_id = body.get("template_id")
@@ -3978,9 +3950,6 @@ async def process_endpoint(
     if env.get("CLIPPY_DESKTOP_MODE", "").strip().lower() in {"1", "true", "yes"}:
         from clippy_local_models import whisper_hardware_acceleration
         env["CLIPPY_WHISPER_GPU"] = "1" if whisper_hardware_acceleration() else "0"
-    if not paid_allowed:
-        # Daily paid-proxy budget hit: this job runs on the free routes only.
-        env.pop("PROXY_URL", None)
     if api_key:
         env["GEMINI_API_KEY"] = api_key # Override with key from request
     else:
@@ -4234,7 +4203,7 @@ async def process_endpoint(
 
     print(f"[attestation] job={job_id} ip={attestation['ip']} source={attestation['source']} ack=true")
 
-    user_id, priority, reservation_id, partial = None, 2, None, None
+    user_id, priority, partial = None, 2, None
 
     # Pre-flight quality gate: probe the offered resolution BEFORE starting, so
     # the user can abort (refresh cookies / update yt-dlp) instead of burning
@@ -4251,16 +4220,7 @@ async def process_endpoint(
             _drop_unstarted_job(job_output_dir)
             return gate
 
-    # A metered URL job never processes more than it paid for: the duration
-    # came from the metering probe, but the download is a second request and
-    # a server can answer it with a much longer file. main.py cuts anything
-    # clearly past the reserved minutes (partial jobs already carry a cut).
-    source_cap = getattr(request.state, "reserved_minutes", None)
-    if url and source_cap and not partial:
-        env["SOURCE_CAP_MINUTES"] = str(source_cap)
-    else:
-        env.pop("SOURCE_CAP_MINUTES", None)
-        source_cap = None
+    env.pop("SOURCE_CAP_MINUTES", None)  # Only restored legacy jobs carry a source cap.
     skip_statics = bool(url) and bool(getattr(request.state, "skip_statics", False))
     if skip_statics:
         env["DOWNLOAD_SKIP_STATICS"] = "1"
@@ -4295,7 +4255,6 @@ async def process_endpoint(
         'source_url': url,
         'attestation': attestation,
         'user_id': user_id,
-        'reservation_id': reservation_id,
         'watermark': env.get("WATERMARK") == "1",
         'partial': partial,
         'webhook_url': webhook_url,
@@ -4320,11 +4279,11 @@ async def process_endpoint(
     # Resume manifest: enough to re-run this job if the container dies mid-flight
     # (a redeploy). No secrets — the env is rebuilt from os.environ on resume.
     manifest_written = _write_resume_manifest(
-        job_id, cmd, priority, user_id, reservation_id,
+        job_id, cmd, priority, user_id,
         watermark=jobs[job_id]['watermark'],
         webhook_url=webhook_url, webhook_secret=webhook_secret,
         base_url=api_base, partial=partial,
-        source_cap_minutes=source_cap, skip_statics=skip_statics,
+        skip_statics=skip_statics,
         via_api_key=jobs[job_id]['via_api_key'],
         community_candidate_id=community_candidate_id,
         whisper_gpu=env.get('CLIPPY_WHISPER_GPU'),
@@ -4889,11 +4848,7 @@ async def edit_clip(
     req: EditRequest,
     request: Request,
 ):
-    # Cloud (paid) mode disables BYOK: ignore any body api_key so it can't skip
-    # the entitlement gate or metering (mirrors resolve_gemini ignoring the
-    # header). Self-host keeps BYOK — the body key wins there.
-    body_key = (req.api_key)
-    final_api_key = body_key or await resolve_gemini(request)
+    final_api_key = req.api_key or await resolve_gemini(request)
 
     if not final_api_key:
         raise gemini_missing_error()
@@ -5276,7 +5231,7 @@ async def get_clip_edl(job_id: str, clip_index: int, request: Request):
             "min_segment_seconds": recut.MIN_SEGMENT_SECONDS,
             "max_total_seconds": recut.MAX_TOTAL_SECONDS,
         },
-        "rerender_minutes": ((0)),
+        "rerender_minutes": 0,  # Keep the legacy EDL response shape.
     }
 
 
@@ -5410,7 +5365,6 @@ async def _rerender_locked(req: RerenderRequest, request: Request, job):
                     "must stay within the original clip range."))
 
     total = recut.total_duration(segments)
-    rerender_minutes = ((0))
 
     v_transcript = (recut.virtual_transcript(transcript, segments)
                     if req.reapply_captions else None)
@@ -5989,10 +5943,7 @@ async def _reframe_locked(req: ReframeRequest, request: Request, job, overrides)
     framing = (clip.get('recipe') or {}).get('framing') or 'auto'
     force_strategy = _FRAMING_STRATEGIES.get(framing)
 
-    # A reframe re-renders the full cut from source — same work as a source-path
-    # rerender, so it meters the same.
     total = recut.total_duration(segments)
-    rerender_minutes = ((0))
 
     # Every default clip ships with burned captions; re-rendering without them
     # would silently hand back a caption-less file.
@@ -6334,24 +6285,10 @@ async def add_subtitles(req: SubtitleRequest, request: Request):
     output_filename = f"subtitled_{generation_id}_{filename}"
     output_path = os.path.join(output_dir, output_filename)
 
-    # Burning captions is FREE. They're table stakes for short-form — a clip
-    # without them barely works on any platform — and the cost is nil: the SRT
-    # comes from the transcript already sitting in metadata.json, and the burn is
-    # a single short FFmpeg pass (4s on CPU for a 12s clip, 1-2s on the GPU).
-    # Charging 2 minutes for that meant 10% of the whole free monthly quota per
-    # captioned clip, roughly what generating the clip cost in the first place —
-    # so people skipped it: only 9% of delivered clips had captions (prod audit,
-    # 25-jul-2026). The endpoint is already gated by require_managed_entitlement
-    # above, so this is not an open door.
-    #
-    # The dubbed path is the exception and keeps the charge: it runs a fresh
-    # Whisper transcription over the translated audio, which is real work.
+    # Dubbed clips need a fresh transcript of the translated audio.
     is_dubbed = filename.startswith("translated_")
-    subtitle_minutes = ((0))
 
     try:
-        # 1. Generate SRT — from the existing transcript, or a fresh
-        # transcription when the audio was dubbed (see the metering note above).
         if is_dubbed:
             print(f"🎙️ Dubbed video detected, transcribing audio for subtitles...")
             def run_transcribe_srt():
@@ -6558,7 +6495,6 @@ async def add_hook(req: HookRequest, request: Request):
         # clip had them) go back on below.
         output_filename = filename
         output_path = input_path
-        reservation_id = None
     else:
         output_filename = f"hooked_{int(time.time())}_{filename}"
         output_path = os.path.join(output_dir, output_filename)

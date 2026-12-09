@@ -14,7 +14,6 @@ def test_font_analysis_uses_only_reported_region_and_evidence(monkeypatch, tmp_p
     store = SimpleNamespace(get=lambda _: {}, get_report=lambda _: report,
         evidence_path=lambda job, asset: tmp_path / (asset + '.png'))
     monkeypatch.setattr(app, '_template_analysis_store', lambda: store)
-    monkeypatch.setattr(app, '_reference_templates_local_only', lambda: None)
     monkeypatch.setattr(app, '_assert_data_storage_available', lambda: None)
     seen = []
     monkeypatch.setattr(font_classifier, 'find_fonts', lambda path, box, model_dir: seen.append((path, box)) or [{'label': 'Example-Bold', 'score': 0.9}])
@@ -28,7 +27,6 @@ def test_font_analysis_uses_only_reported_region_and_evidence(monkeypatch, tmp_p
 
 def test_font_label_resolution_returns_only_verified_catalog_match(monkeypatch):
     from template_system.adapters import google_fonts
-    monkeypatch.setattr(app, '_reference_templates_local_only', lambda: None)
     monkeypatch.setattr(app, '_assert_data_storage_available', lambda: None)
     monkeypatch.setattr(google_fonts, 'resolve_model_label', lambda label: {'family': 'Example', 'weight': 700, 'style': 'normal', 'license': 'OFL'} if label == 'Example-Bold' else None)
     assert asyncio.run(app.resolve_template_font_label(app.TemplateFontLabelRequest(label='Example-Bold')))['family'] == 'Example'

@@ -253,7 +253,6 @@ def decode_activity(video_path, start_s, duration_s, boxes, fps,
     small_h = max(int(orig_h * small_w / orig_w), 2)
     small_h += small_h % 2
     scale = orig_w / float(small_w)
-    frame_bytes = small_w * small_h * 3
 
     regions = [mouth_region(b, small_w, small_h, scale) for b in boxes]
 

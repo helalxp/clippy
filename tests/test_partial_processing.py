@@ -11,7 +11,7 @@ import pytest
 app_module = pytest.importorskip("app")
 
 
-# Endpoint: max_minutes reaches the reservation, the cut reaches the job
+# Endpoint and recovery: new jobs run whole; old partial jobs keep their cut.
 # --------------------------------------------------------------------------- #
 def _post_process(json_body):
     async def _do():
@@ -56,10 +56,12 @@ def test_whole_video_job_is_untouched(dirs, monkeypatch):
     assert resp.status_code == 200
     job = app_module.jobs[resp.json()["job_id"]]
     assert "MAX_SOURCE_MINUTES" not in job["env"]
+    assert "SOURCE_CAP_MINUTES" not in job["env"]
     assert resp.json()["partial"] is None
     assert job["partial"] is None
     manifest = json.loads((dirs[0] / resp.json()["job_id"] / app_module._RESUME_FILE).read_text(encoding="utf-8"))
     assert "reservation_id" not in manifest
+    assert "source_cap_minutes" not in manifest
     assert "via_api_key" not in manifest
 
 

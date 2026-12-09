@@ -10,7 +10,6 @@ import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from ultralytics import YOLO
-import torch
 import os
 import math
 import numpy as np

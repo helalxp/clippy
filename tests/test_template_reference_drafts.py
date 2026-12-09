@@ -468,7 +468,6 @@ def test_api_saves_and_lists_local_template_drafts(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "_template_analysis_store", lambda: store)
     monkeypatch.setattr(app_module, "_template_system_storage", lambda: template_storage)
     monkeypatch.setattr(app_module, "_assert_data_storage_available", lambda: None)
-    monkeypatch.setattr(app_module, "_reference_templates_local_only", lambda: None)
 
     saved = asyncio.run(app_module.save_template_analysis_draft(
         job["id"],

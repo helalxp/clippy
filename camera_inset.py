@@ -341,7 +341,6 @@ def detect(video_path, samples=10, *, start_frame=0, end_frame=None, template_sc
     layout" rather than as an error.
     """
     import cv2
-    import numpy as np
     import main as m
     import screencast_layout
 
