@@ -172,8 +172,10 @@ function App() {
   const [processingMedia, setProcessingMedia] = useState(null);
   const [activeTab, setActiveTab] = useState('dashboard'); // dashboard, settings
   const [communityHighlightsVisited, setCommunityHighlightsVisited] = useState(false);
+  const [settingsVisited, setSettingsVisited] = useState(false);
   useEffect(() => {
     if (activeTab === 'community-highlights') setCommunityHighlightsVisited(true);
+    if (activeTab === 'settings') setSettingsVisited(true);
   }, [activeTab]);
   // Community Highlights actions are gated by the connected provider matching
   // the entered stream URL, not by the separate Clippy cloud-account session.
@@ -1076,8 +1078,9 @@ function App() {
           )}
 
           {/* View: Settings */}
-          {activeTab === 'settings' && (
-            <div className="h-full overflow-y-auto p-4 sm:p-8 max-w-2xl mx-auto animate-fade">
+          {/* Keep the updater resource alive when Settings is hidden. */}
+          {(settingsVisited || activeTab === 'settings') && (
+            <div hidden={activeTab !== 'settings'} className="h-full overflow-y-auto p-4 sm:p-8 max-w-2xl mx-auto animate-fade">
               <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 mb-8">
                 <div>
                   <p className="eyebrow mb-1.5">08 · SETTINGS</p>
@@ -1087,8 +1090,9 @@ function App() {
                   <Shield size={12} className="text-ok shrink-0" /> Privacy: keys only live in your browser (sent to backend just to process)
                 </div>
               </div>
-              <CommunityHighlightsConnections compact />
+              {activeTab === 'settings' && <CommunityHighlightsConnections compact />}
               <DesktopUpdaterCard />
+              {activeTab === 'settings' && <>
               {/* Local desktop installs manage their one-time runtime setup separately
                   from optional model weights. Cloud accounts do not expose local paths. */}
               <LocalModelSettings />
@@ -1209,6 +1213,7 @@ function App() {
                   </div>
                 </div>
               </div>
+              </>}
             </div>
           )}
 
