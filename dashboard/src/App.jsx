@@ -199,12 +199,11 @@ function App() {
     if (status === 'processing') activeWork.push('clip generation');
     if (bulkSub.running) activeWork.push('bulk subtitle processing');
     if (downloadingAll) activeWork.push('clip download');
-    if (processingMedia) activeWork.push('media processing');
     if (editingClip !== null) activeWork.push('clip editing');
     if (reframingClip !== null) activeWork.push('clip reframing');
     window.__CLIPPY_ACTIVE_WORK__ = activeWork;
     return () => { window.__CLIPPY_ACTIVE_WORK__ = []; };
-  }, [status, bulkSub.running, downloadingAll, processingMedia, editingClip, reframingClip]);
+  }, [status, bulkSub.running, downloadingAll, editingClip, reframingClip]);
 
 
   // Silent-success "saved" states for the settings key inputs (design.md: no alert popups)

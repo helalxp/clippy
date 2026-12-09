@@ -301,3 +301,5 @@ Capture one normal cold/warm startup and one representative raw-video generation
 ### 2026-12-09: preserve a pending desktop update across tabs
 
 On installed v0.3.6, leaving Settings during download or after signature verification reset the updater and required a new download. Settings now keeps the updater mounted once visited; other Settings controls still unmount when hidden. This preserves Tauri's existing update handle for the current app session without changing signature verification, cancellation, or installation.
+
+A completed or reopened project can retain a media preview without active processing. The updater no longer treats that preview as work; live generation, editor work, and native/backend readiness gates still block installation.
